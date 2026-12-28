@@ -2,6 +2,86 @@
 
 Big data analysis of the Bluesky social network, built on a Lambda architecture.
 
+See [PLAN.md](PLAN.md) for the problem, the architecture and the modules A to E mentioned below.
+
+## Project structure
+
+There is one top-level folder per layer of the architecture. Entries marked `*` exist today; the
+rest is the target layout, to be created as each module is built.
+
+```
+bluesky-social-network-analysis/
+├── crawler/                    # INGESTION: Jetstream -> files and Kafka
+│   ├── crawl_jetstream.py    * # collect events into compressed files
+│   ├── kafka_producer.py       # send live events to the bluesky.raw topic
+│   └── replay.py               # send saved files through Kafka for offline demos
+│
+├── speed/                      # SPEED LAYER: Spark Structured Streaming
+│   ├── radar_job.py            # entry point: Kafka -> state -> ranked list
+│   ├── post_state.py           # state kept for every recent post
+│   └── scoring.py              # load the model and score small posts
+│
+├── batch/                      # BATCH LAYER: Spark on Delta Lake
+│   ├── delta_quickstart.py   * # minimal example of the lake
+│   ├── bronze/                 # raw events, stored unchanged
+│   ├── silver/                 # posts and reposts, without duplicates and deletes
+│   ├── gold/                   # labels, outcomes of past radar lists
+│   └── graph/                  # PageRank, spread counts, communities -> accounts
+│
+├── ml/                         # MODEL: used by both layers
+│   ├── features.py             # the only feature code, for training and live scoring
+│   ├── train.py
+│   ├── evaluate.py             # comparison with the simple rankings
+│   └── suspicious_groups.py
+│
+├── serving/                    # SERVING LAYER: Elasticsearch and Kibana
+│   ├── mappings/               # one JSON mapping per index
+│   ├── sample_docs/            # made-up rows for building the dashboard early
+│   └── dashboards/             # exported Kibana dashboards (.ndjson)
+│
+├── common/                     # shared by all layers
+│   ├── schemas.py              # Spark schemas of the events and the shared tables
+│   ├── config.py               # read conf/ and environment variables
+│   ├── spark.py                # create a Spark session with Delta and Kafka support
+│   └── es_writer.py            # write a DataFrame to an Elasticsearch index
+│
+├── orchestration/              # schedule and order of the batch jobs
+├── infra/                      # docker-compose.yml, Dockerfiles, service settings
+├── conf/                       # settings.yaml: radar thresholds, topic, table and index names
+├── scripts/                    # one-off helpers: create topics, load mappings
+├── notebooks/                  # exploration only, never imported by a job
+├── tests/
+│   ├── unit/                   # functions tested on small DataFrames
+│   ├── integration/            # Kafka -> Spark -> Elasticsearch
+│   └── fixtures/               # a few sample events, as plain .jsonl
+│
+├── data/                       # local crawl output, ignored by Git
+├── .env.example                # names of the required variables, without values
+├── pyproject.toml              # dependencies and lint settings
+├── PLAN.md                   *
+└── README.md                 *
+```
+
+| Module | Folders |
+|---|---|
+| A: Ingestion and dashboard | `crawler/`, `serving/`, `infra/`, `scripts/` |
+| B: Speed layer | `speed/` |
+| C: Batch layer and data lake | `batch/bronze/`, `batch/silver/`, `batch/gold/`, `orchestration/` |
+| D: Influence and communities | `batch/graph/` |
+| E: Ranking model and anomaly detection | `ml/` |
+| Everyone | `common/`, `conf/`, `tests/` |
+
+Rules that keep the modules independent:
+
+- **Layers exchange data, not code.** They meet through the Kafka topic, Delta tables and
+  Elasticsearch indexes listed in [PLAN.md](PLAN.md#shared-data). Only `common/` and `ml/` may be
+  imported by other folders.
+- **Features are written once.** Training and live scoring both import `ml/features.py`, so the
+  model sees the same inputs in both.
+- **Settings live in `conf/`, secrets in `.env`.** Neither belongs in the code, and `.env` is
+  never committed.
+- **Data and trained models stay out of Git.** They go to the data lake.
+
 ## Crawler
 
 [crawler/crawl_jetstream.py](crawler/crawl_jetstream.py) collects posts, likes, reposts and
