@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["websockets>=13"]
+# dependencies = ["filelock==4.7.0", "websockets==17.4"]
 # ///
 """Crawl real-time Bluesky data through Jetstream.
 
@@ -22,7 +22,6 @@ or were left behind by a crash.
 
 import argparse
 import asyncio
-import fcntl
 import gzip
 import json
 import shutil
@@ -34,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
+from filelock import FileLock, Timeout
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
@@ -78,14 +78,6 @@ class RawWriter:
         self.files_written = 0
         self.compressed_bytes = 0
 
-        # Two crawlers sharing a directory would overwrite each other's cursor.
-        out_dir.mkdir(parents=True, exist_ok=True)
-        self.lock = open(out_dir / ".lock", "w")
-        try:
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            sys.exit(f"Another crawler is already writing to {out_dir}")
-
     def load_cursor(self) -> int | None:
         try:
             return int(self.cursor_file.read_text())
@@ -112,7 +104,9 @@ class RawWriter:
         folder = self.out_dir / f"date={t:%Y-%m-%d}" / f"hour={t:%H}"
         folder.mkdir(parents=True, exist_ok=True)
         self.path = folder / f"{time_us}-{int(time.time())}.jsonl.gz"
-        self.file = gzip.open(f"{self.path}.part", "wt", encoding="utf-8", compresslevel=6)
+        self.file = gzip.open(
+            f"{self.path}.part", "wt", encoding="utf-8", newline="\n", compresslevel=6
+        )
         self.hour = hour
         self.opened_at = time.monotonic()
 
@@ -281,9 +275,11 @@ async def main(args) -> None:
 
     crawler = asyncio.create_task(crawl(args, writer, stats, cursor))
     reporter = asyncio.create_task(report(stats, args.log_every))
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, crawler.cancel)
+    # asyncio.run handles Ctrl+C on Windows, where add_signal_handler is unavailable.
+    if sys.platform != "win32":
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, crawler.cancel)
     try:
         async with asyncio.timeout(args.duration or None):
             await crawler
@@ -322,4 +318,13 @@ def parse_args():
 
 
 if __name__ == "__main__":
-    asyncio.run(main(parse_args()))
+    # Redirected Windows output may use a code page that cannot encode every hashtag.
+    sys.stdout.reconfigure(errors="backslashreplace")
+    args = parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    try:
+        # Keep the lock through file rotation and the final cursor update.
+        with FileLock(args.out / ".lock", timeout=0):
+            asyncio.run(main(args))
+    except Timeout:
+        sys.exit(f"Another crawler is already writing to {args.out}")

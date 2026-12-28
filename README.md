@@ -46,7 +46,7 @@ bluesky-social-network-analysis/
 │   └── es_writer.py            # write a DataFrame to an Elasticsearch index
 │
 ├── orchestration/              # schedule and order of the batch jobs
-├── infra/                      # docker-compose.yml, Dockerfiles, service settings
+├── infra/                    * # docker-compose.yml, Dockerfiles, service settings
 ├── conf/                       # settings.yaml: radar thresholds, topic, table and index names
 ├── scripts/                    # one-off helpers: create topics, load mappings
 ├── notebooks/                  # exploration only, never imported by a job
@@ -88,7 +88,9 @@ Rules that keep the modules independent:
 follows from Jetstream, Bluesky's public event stream. No account is needed. Expect about
 330 events per second.
 
-Install [uv](https://docs.astral.sh/uv/), then run:
+Run from the repository root. On Windows, Linux or WSL, install
+[uv](https://docs.astral.sh/uv/) and run the script directly. It declares its own
+dependencies and requires Python 3.11 or newer.
 
 ```bash
 uv run crawler/crawl_jetstream.py                         # 60-second trial
@@ -96,8 +98,16 @@ uv run crawler/crawl_jetstream.py --duration 0 --resume   # run continuously, co
 uv run crawler/crawl_jetstream.py --help                  # all options
 ```
 
-A continuous crawl uses about 5 GB per day. If you only need data to develop against, a few
-minutes is enough.
+For a shared Python 3.12 environment with Docker Compose, use the same crawler flags
+after the service name.
+
+```bash
+docker compose -f infra/docker-compose.yml run --rm crawler --duration 60
+```
+
+Both commands write to `data/raw` on the host. Use one crawler per output directory.
+The crawler checks for at least 10 GB of free space by default. A continuous crawl
+uses about 5 GB per day. A few minutes is enough for a development sample.
 
 ## Raw data
 

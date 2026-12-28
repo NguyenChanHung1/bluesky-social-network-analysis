@@ -1,0 +1,9 @@
+services:
+  crawler:
+    profiles: ["capture"]
+    image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58
+    working_dir: /app
+    entrypoint: ["uv", "run", "crawler/crawl_jetstream.py"]
+    volumes:
+      - ../crawler:/app/crawler:ro
+      - ../data/raw:/app/data/raw
