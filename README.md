@@ -13,6 +13,7 @@ rest is the target layout, to be created as each module is built.
 bluesky-social-network-analysis/
 ├── crawler/                    # INGESTION: Jetstream -> files and Kafka
 │   ├── crawl_jetstream.py    * # collect events into compressed files
+│   ├── check_sample.py       * # check saved events, UTC partitions and cursor
 │   ├── kafka_producer.py       # send live events to the bluesky.raw topic
 │   └── replay.py               # send saved files through Kafka for offline demos
 │
@@ -51,7 +52,7 @@ bluesky-social-network-analysis/
 ├── scripts/                    # one-off helpers: create topics, load mappings
 ├── notebooks/                  # exploration only, never imported by a job
 ├── tests/
-│   ├── unit/                   # functions tested on small DataFrames
+│   ├── unit/                 * # offline tests with small inputs
 │   ├── integration/            # Kafka -> Spark -> Elasticsearch
 │   └── fixtures/               # a few sample events, as plain .jsonl
 │
@@ -108,6 +109,25 @@ docker compose -f infra/docker-compose.yml run --rm crawler --duration 60
 Both commands write to `data/raw` on the host. Use one crawler per output directory.
 The crawler checks for at least 10 GB of free space by default. A continuous crawl
 uses about 5 GB per day. A few minutes is enough for a development sample.
+
+### Check a sample
+
+To exercise file rotation and resume without touching an existing crawl, use a separate
+directory. Run the commands in order and let each one finish.
+
+```bash
+uv run crawler/crawl_jetstream.py --out data/sample --duration 60 --rotate 20
+uv run crawler/crawl_jetstream.py --out data/sample --duration 10 --resume
+uv run crawler/check_sample.py data/sample
+```
+
+The check reads completed gzip files, checks event fields and UTC partitions, then
+compares the saved cursor with the last event in the most recently written file.
+Run it in the original directory after the crawler stops. Copying files can change
+their modification times. Counts include events replayed by the five-second rewind.
+For a default crawl, use `uv run crawler/check_sample.py data/raw`.
+
+Run the offline tests with `uv run --python 3.12 python -m unittest discover -s tests/unit`.
 
 ## Raw data
 
