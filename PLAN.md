@@ -208,9 +208,8 @@ and half in the lake.
 To load a crawled file into a local Kafka:
 
 ```bash
-docker run -d --name kafka -p 9092:9092 apache/kafka:3.9.1
-sleep 15   # wait for Kafka to start
-gzip -dc <crawled file>.jsonl.gz | docker exec -i kafka \
+./infra/up.sh
+gzip -dc <crawled file>.jsonl.gz | docker exec -i bluesky-kafka-1 \
   /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic bluesky.raw
 ```
 
