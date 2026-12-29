@@ -17,26 +17,25 @@ bluesky-social-network-analysis/
 │   └── replay.py               # send saved files through Kafka for offline demos
 │
 ├── speed/                      # SPEED LAYER: Spark Structured Streaming
-│   ├── radar_job.py            # entry point: Kafka -> state -> ranked list
-│   ├── post_state.py           # state kept for every recent post
-│   └── scoring.py              # load the model and score small posts
+│   ├── live_posts_job.py       # entry point: Kafka -> live_posts
+│   └── post_state.py           # state kept for every recent post
 │
 ├── batch/                      # BATCH LAYER: Spark on Delta Lake
 │   ├── delta_quickstart.py   * # minimal example of the lake
 │   ├── bronze/                 # raw events, stored unchanged
 │   ├── silver/                 # posts and reposts, without duplicates and deletes
-│   ├── gold/                   # labels, outcomes of past radar lists
+│   ├── gold/                   # training examples: past posts and how far they spread
 │   └── graph/                  # PageRank, spread counts, communities -> accounts
 │
-├── ml/                         # MODEL: used by both layers
+├── ml/                         # MODEL: trained in the batch layer, applied in the serving layer
 │   ├── features.py             # the only feature code, for training and live scoring
+│   ├── ranker.py               # score(): called by serving/radar_job.py
 │   ├── train.py
-│   ├── evaluate.py             # comparison with the simple rankings
-│   └── suspicious_groups.py
+│   └── evaluate.py             # comparison with the simple rankings
 │
-├── serving/                    # SERVING LAYER: Elasticsearch and Kibana
+├── serving/                    # SERVING LAYER: combine both layers, Elasticsearch, Kibana
+│   ├── radar_job.py            # live_posts + accounts + model -> radar_posts
 │   ├── mappings/               # one JSON mapping per index
-│   ├── sample_docs/            # made-up rows for building the dashboard early
 │   └── dashboards/             # exported Kibana dashboards (.ndjson)
 │
 ├── common/                     # shared by all layers
@@ -45,17 +44,16 @@ bluesky-social-network-analysis/
 │   ├── spark.py                # create a Spark session with Delta and Kafka support
 │   └── es_writer.py            # write a DataFrame to an Elasticsearch index
 │
-├── orchestration/              # schedule and order of the batch jobs
-├── infra/                      # docker-compose.yml, Dockerfiles, service settings
+├── orchestration/              # daily script that runs the batch jobs in order
+├── infra/                      # docker-compose.yml, service settings, topic and index creation
 ├── conf/                       # settings.yaml: radar thresholds, topic, table and index names
-├── scripts/                    # one-off helpers: create topics, load mappings
 ├── notebooks/                  # exploration only, never imported by a job
 ├── tests/
 │   ├── unit/                   # functions tested on small DataFrames
 │   ├── integration/            # Kafka -> Spark -> Elasticsearch
 │   └── fixtures/               # a few sample events, as plain .jsonl
 │
-├── data/                       # local crawl output, ignored by Git
+├── data/                       # local crawl output and local lake, ignored by Git
 ├── .env.example                # names of the required variables, without values
 ├── pyproject.toml              # dependencies and lint settings
 ├── PLAN.md                   *
@@ -64,18 +62,19 @@ bluesky-social-network-analysis/
 
 | Module | Folders |
 |---|---|
-| A: Ingestion and dashboard | `crawler/`, `serving/`, `infra/`, `scripts/` |
-| B: Speed layer | `speed/` |
+| A: Ingestion and infrastructure | `crawler/`, `serving/mappings/`, `infra/` |
+| B: Speed layer and radar | `speed/`, `serving/radar_job.py` |
 | C: Batch layer and data lake | `batch/bronze/`, `batch/silver/`, `batch/gold/`, `orchestration/` |
 | D: Influence and communities | `batch/graph/` |
-| E: Ranking model and anomaly detection | `ml/` |
+| E: Ranking model and dashboard | `ml/`, `serving/dashboards/` |
 | Everyone | `common/`, `conf/`, `tests/` |
 
 Rules that keep the modules independent:
 
+- **Speed and batch never read each other's results.** Only `serving/` combines them.
 - **Layers exchange data, not code.** They meet through the Kafka topic, Delta tables and
-  Elasticsearch indexes listed in [PLAN.md](PLAN.md#shared-data). Only `common/` and `ml/` may be
-  imported by other folders.
+  Elasticsearch indexes described in [PLAN.md](PLAN.md#5-how-to-work-in-parallel). Only `common/`
+  and `ml/` may be imported by other folders.
 - **Features are written once.** Training and live scoring both import `ml/features.py`, so the
   model sees the same inputs in both.
 - **Settings live in `conf/`, secrets in `.env`.** Neither belongs in the code, and `.env` is
@@ -86,7 +85,7 @@ Rules that keep the modules independent:
 
 [crawler/crawl_jetstream.py](crawler/crawl_jetstream.py) collects posts, likes, reposts and
 follows from Jetstream, Bluesky's public event stream. No account is needed. Expect about
-330 events per second.
+350 events per second.
 
 Install [uv](https://docs.astral.sh/uv/), then run:
 
