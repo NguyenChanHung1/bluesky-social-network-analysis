@@ -1,0 +1,44 @@
+{"create":{"_index":"radar_posts","_id":"1"}}
+{"rank":1,"post_uri":"at://did:plc:demoreader0101/app.bsky.feed.post/demo1","post_url":"https://bsky.app/profile/did:plc:demoreader0101/post/demo1","text":"First swifts over the river this morning","author_did":"did:plc:demoreader0101","created_at":"2026-12-27T21:15:00Z","score":6.0,"reposts_now":6,"reposts_30m":6,"community_name":"Birdwatching","top_reposters":["did:plc:demoreader0001"],"snapshot_ts":"2026-12-27T22:00:00Z","updated_at":"2026-12-27T22:00:09Z"}
+{"create":{"_index":"accounts","_id":"did:plc:demoreader0001"}}
+{"did":"did:plc:demoreader0001","pagerank_pct":99.1,"spread_count":25,"community_id":"0","community_name":"Birdwatching","is_kol":true,"computed_at":"2026-12-27T04:00:00Z"}
+{"create":{"_index":"radar_posts","_id":"2"}}
+{"rank":2,"post_uri":"at://did:plc:demoreader0102/app.bsky.feed.post/demo2","post_url":"https://bsky.app/profile/did:plc:demoreader0102/post/demo2","text":"Sketchbook studies in ink","author_did":"did:plc:demoreader0102","created_at":"2026-12-27T21:14:00Z","score":5.0,"reposts_now":8,"reposts_30m":5,"community_name":"Art","top_reposters":["did:plc:demoreader0002"],"snapshot_ts":"2026-12-27T22:00:00Z","updated_at":"2026-12-27T22:00:09Z"}
+{"create":{"_index":"accounts","_id":"did:plc:demoreader0002"}}
+{"did":"did:plc:demoreader0002","pagerank_pct":98.2,"spread_count":30,"community_id":"1","community_name":"Art","is_kol":true,"computed_at":"2026-12-27T04:00:00Z"}
+{"create":{"_index":"radar_posts","_id":"3"}}
+{"rank":3,"post_uri":"at://did:plc:demoreader0103/app.bsky.feed.post/demo3","post_url":"https://bsky.app/profile/did:plc:demoreader0103/post/demo3","text":"Bird count starts on Saturday","author_did":"did:plc:demoreader0103","created_at":"2026-12-27T21:13:00Z","score":4.0,"reposts_now":5,"reposts_30m":4,"community_name":"Birdwatching","top_reposters":["did:plc:demoreader0003"],"snapshot_ts":"2026-12-27T22:00:00Z","updated_at":"2026-12-27T22:00:09Z"}
+{"create":{"_index":"accounts","_id":"did:plc:demoreader0003"}}
+{"did":"did:plc:demoreader0003","pagerank_pct":97.3,"spread_count":47,"community_id":"0","community_name":"Birdwatching","is_kol":false,"computed_at":"2026-12-27T04:00:00Z"}
+{"create":{"_index":"radar_posts","_id":"4"}}
+{"rank":4,"post_uri":"at://did:plc:demoreader0104/app.bsky.feed.post/demo4","post_url":"https://bsky.app/profile/did:plc:demoreader0104/post/demo4","text":"New bus routes to the harbour","author_did":"did:plc:demoreader0104","created_at":"2026-12-27T21:12:00Z","score":3.0,"reposts_now":7,"reposts_30m":3,"community_name":"Local news","top_reposters":["did:plc:demoreader0004"],"snapshot_ts":"2026-12-27T22:00:00Z","updated_at":"2026-12-27T22:00:09Z"}
+{"create":{"_index":"accounts","_id":"did:plc:demoreader0004"}}
+{"did":"did:plc:demoreader0004","pagerank_pct":96.4,"spread_count":12,"community_id":"2","community_name":"Local news","is_kol":true,"computed_at":"2026-12-27T04:00:00Z"}
+{"create":{"_index":"ingest_metrics","_id":"2026-12-27T21:56:00Z"}}
+{"minute":"2026-12-27T21:56:00Z","events":22011,"posts":2200,"reposts":2050,"likes":14561,"follows":1600,"other":1600}
+{"create":{"_index":"ingest_metrics","_id":"2026-12-27T21:57:00Z"}}
+{"minute":"2026-12-27T21:57:00Z","events":21768,"posts":2200,"reposts":2050,"likes":14318,"follows":1600,"other":1600}
+{"create":{"_index":"ingest_metrics","_id":"2026-12-27T21:58:00Z"}}
+{"minute":"2026-12-27T21:58:00Z","events":22203,"posts":2200,"reposts":2050,"likes":14753,"follows":1600,"other":1600}
+{"create":{"_index":"ingest_metrics","_id":"2026-12-27T21:59:00Z"}}
+{"minute":"2026-12-27T21:59:00Z","events":23388,"posts":2200,"reposts":2050,"likes":15938,"follows":1600,"other":1600}
+{"create":{"_index":"ingest_metrics","_id":"2026-12-27T22:00:00Z"}}
+{"minute":"2026-12-27T22:00:00Z","events":23371,"posts":2200,"reposts":2050,"likes":15921,"follows":1600,"other":1600}
+{"create":{"_index":"model_eval","_id":"2026-12-27T14:00:00Z_model"}}
+{"snapshot_ts":"2026-12-27T14:00:00Z","ranking":"model","precision_at_20":0.2,"post_count":21580}
+{"create":{"_index":"model_eval","_id":"2026-12-27T14:00:00Z_most_reposted"}}
+{"snapshot_ts":"2026-12-27T14:00:00Z","ranking":"most_reposted","precision_at_20":0.05,"post_count":21580}
+{"create":{"_index":"model_eval","_id":"2026-12-27T14:00:00Z_fastest"}}
+{"snapshot_ts":"2026-12-27T14:00:00Z","ranking":"fastest","precision_at_20":0.1,"post_count":21580}
+{"create":{"_index":"model_eval","_id":"2026-12-27T15:00:00Z_model"}}
+{"snapshot_ts":"2026-12-27T15:00:00Z","ranking":"model","precision_at_20":0.15,"post_count":21581}
+{"create":{"_index":"model_eval","_id":"2026-12-27T15:00:00Z_most_reposted"}}
+{"snapshot_ts":"2026-12-27T15:00:00Z","ranking":"most_reposted","precision_at_20":0.15,"post_count":21581}
+{"create":{"_index":"model_eval","_id":"2026-12-27T15:00:00Z_fastest"}}
+{"snapshot_ts":"2026-12-27T15:00:00Z","ranking":"fastest","precision_at_20":0.1,"post_count":21581}
+{"create":{"_index":"model_eval","_id":"2026-12-27T16:00:00Z_model"}}
+{"snapshot_ts":"2026-12-27T16:00:00Z","ranking":"model","precision_at_20":0.25,"post_count":21582}
+{"create":{"_index":"model_eval","_id":"2026-12-27T16:00:00Z_most_reposted"}}
+{"snapshot_ts":"2026-12-27T16:00:00Z","ranking":"most_reposted","precision_at_20":0.1,"post_count":21582}
+{"create":{"_index":"model_eval","_id":"2026-12-27T16:00:00Z_fastest"}}
+{"snapshot_ts":"2026-12-27T16:00:00Z","ranking":"fastest","precision_at_20":0.15,"post_count":21582}

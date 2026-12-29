@@ -36,7 +36,7 @@ bluesky-social-network-analysis/
 ├── serving/                    # SERVING LAYER: combine both layers, Elasticsearch, Kibana
 │   ├── radar_job.py            # live_posts + accounts + model -> radar_posts
 │   ├── mappings/             * # field types of each Elasticsearch index, one file per index
-│   └── dashboards/             # exported Kibana dashboards (.ndjson)
+│   └── dashboards/           * # exported Kibana dashboards (.ndjson)
 │
 ├── common/                     # shared by all layers
 │   ├── schemas.py              # Spark schemas of the events and the shared tables
@@ -112,6 +112,11 @@ curl -X DELETE localhost:9200/<index>
 
 See [ml/README.md](ml/README.md) for the scoring function used by B, the daily job
 scheduled by C and the offline tests. The tests run without Kafka, Delta tables or Elasticsearch.
+
+## Dashboard
+
+[Import the Kibana dashboard](serving/dashboards/README.md) to see the latest radar,
+account influence and ranking precision. A small fixture is available for an empty test cluster.
 
 ## Crawler
 
