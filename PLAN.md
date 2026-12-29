@@ -221,7 +221,7 @@ gzip -dc <crawled file>.jsonl.gz | docker exec -i kafka \
   `radar_posts`.
 - **Time** is always UTC. Spark tables use `timestamp`; JSON uses `2026-12-27T22:00:00Z`.
 - **Event time is `time_us`.** Never use the computer's clock or Kafka's timestamp to decide how
-  old something is, otherwise replaying saved data gives wrong results.
+  old something is, otherwise loading saved data gives wrong results.
 - **Identifiers** are full strings: `did:plc:...` for accounts, `at://...` for posts.
 - **Empty values** are `null`, and only in fields marked "can be null".
 - **Changing a format:** adding a field is free. Renaming, removing or changing the type of a field
@@ -253,7 +253,6 @@ Brings every event into Kafka and runs the shared services.
 
 - Run Kafka, Elasticsearch and Kibana with one Docker Compose file.
 - Send crawler events to Kafka, and keep writing them to compressed files as a backup.
-- Write a replay tool that sends saved files through Kafka at a chosen speed, for offline demos.
 - Create the Elasticsearch indexes with the field types given in this document, before any module
   writes to them. Otherwise timestamps are stored as numbers.
 - Count events every minute.
@@ -292,7 +291,6 @@ Quantity: 1 row per minute, 1,440 per day, each with about 21,000 events.
 
 - One command starts all services on a new computer.
 - Stopping the crawler for a minute and restarting it leaves no gap in Kafka.
-- The replay tool can feed B and C without an internet connection.
 
 ### Module B: Speed layer and radar
 
@@ -619,7 +617,8 @@ Predicts which small posts will spread, proves that the prediction is useful, an
 #### Work of E
 
 - Write the feature code once, in `ml/features.py`, for both training and live scoring.
-- Train the ranking model every day, always testing on later data than it was trained on.
+- Train the ranking model every day, always testing on later data than it was trained on. Leave a
+  6-hour gap between the two, because outcomes look 6 hours ahead.
 - Compare it with two simple rankings: most reposted, and most reposted in the last 30 minutes.
 - Build the dashboard:
 
@@ -630,8 +629,8 @@ Predicts which small posts will spread, proves that the prediction is useful, an
 | Reliability | How often each ranking was right, processing delay, events per minute | `model_eval`, `radar_posts`, `ingest_metrics` |
 
 Processing delay is `updated_at` minus `snapshot_ts` in `radar_posts`; it is only meaningful on live
-data, not on a replay. Accounts are shown as links to `https://bsky.app/profile/<did>`, since the data
-contains no display names.
+data, not on data loaded from files. Accounts are shown as links to
+`https://bsky.app/profile/<did>`, since the data contains no display names.
 
 #### Output of E
 

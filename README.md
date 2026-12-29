@@ -13,8 +13,7 @@ rest is the target layout, to be created as each module is built.
 bluesky-social-network-analysis/
 ├── crawler/                    # INGESTION: Jetstream -> files and Kafka
 │   ├── crawl_jetstream.py    * # collect events into compressed files
-│   ├── kafka_producer.py     * # send live events to the bluesky.raw topic
-│   └── replay.py               # send saved files through Kafka for offline demos
+│   └── kafka_producer.py     * # send live events to the bluesky.raw topic
 │
 ├── speed/                      # SPEED LAYER: Spark Structured Streaming
 │   ├── live_posts_job.py       # entry point: Kafka -> live_posts
