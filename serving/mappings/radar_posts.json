@@ -1,0 +1,21 @@
+{
+  "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "rank": {"type": "integer"},
+      "post_uri": {"type": "keyword"},
+      "post_url": {"type": "keyword"},
+      "text": {"type": "text"},
+      "author_did": {"type": "keyword"},
+      "created_at": {"type": "date"},
+      "score": {"type": "double"},
+      "reposts_now": {"type": "integer"},
+      "reposts_30m": {"type": "integer"},
+      "community_name": {"type": "keyword"},
+      "top_reposters": {"type": "keyword"},
+      "snapshot_ts": {"type": "date"},
+      "updated_at": {"type": "date"}
+    }
+  }
+}

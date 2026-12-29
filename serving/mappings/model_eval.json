@@ -1,0 +1,12 @@
+{
+  "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "snapshot_ts": {"type": "date"},
+      "ranking": {"type": "keyword"},
+      "precision_at_20": {"type": "double"},
+      "post_count": {"type": "integer"}
+    }
+  }
+}

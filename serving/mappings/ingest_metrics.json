@@ -1,0 +1,15 @@
+{
+  "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "minute": {"type": "date"},
+      "events": {"type": "long"},
+      "posts": {"type": "long"},
+      "reposts": {"type": "long"},
+      "likes": {"type": "long"},
+      "follows": {"type": "long"},
+      "other": {"type": "long"}
+    }
+  }
+}

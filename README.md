@@ -13,8 +13,8 @@ rest is the target layout, to be created as each module is built.
 bluesky-social-network-analysis/
 ├── crawler/                    # INGESTION: Jetstream -> files and Kafka
 │   ├── crawl_jetstream.py    * # collect events into compressed files
-│   ├── kafka_producer.py       # send live events to the bluesky.raw topic
-│   └── replay.py               # send saved files through Kafka for offline demos
+│   ├── kafka_producer.py     * # send live events to the bluesky.raw topic
+│   └── ingest_metrics.py     * # count events per minute, for the dashboard
 │
 ├── speed/                      # SPEED LAYER: Spark Structured Streaming
 │   ├── live_posts_job.py       # entry point: Kafka -> live_posts
@@ -35,7 +35,7 @@ bluesky-social-network-analysis/
 │
 ├── serving/                    # SERVING LAYER: combine both layers, Elasticsearch, Kibana
 │   ├── radar_job.py            # live_posts + accounts + model -> radar_posts
-│   ├── mappings/               # one JSON mapping per index
+│   ├── mappings/             * # field types of each Elasticsearch index, one file per index
 │   └── dashboards/             # exported Kibana dashboards (.ndjson)
 │
 ├── common/                     # shared by all layers
@@ -45,7 +45,7 @@ bluesky-social-network-analysis/
 │   └── es_writer.py            # write a DataFrame to an Elasticsearch index
 │
 ├── orchestration/              # daily script that runs the batch jobs in order
-├── infra/                      # docker-compose.yml, service settings, topic and index creation
+├── infra/                    * # docker-compose.yml, service settings, topic and index creation
 ├── conf/                       # settings.yaml: radar thresholds, topic, table and index names
 ├── notebooks/                  # exploration only, never imported by a job
 ├── tests/
@@ -54,7 +54,7 @@ bluesky-social-network-analysis/
 │   └── fixtures/               # a few sample events, as plain .jsonl
 │
 ├── data/                       # local crawl output and local lake, ignored by Git
-├── .env.example                # names of the required variables, without values
+├── .env.example              * # settings that differ per computer
 ├── pyproject.toml              # dependencies and lint settings
 ├── PLAN.md                   *
 └── README.md                 *
@@ -81,6 +81,33 @@ Rules that keep the modules independent:
   never committed.
 - **Data and trained models stay out of Git.** They go to the data lake.
 
+## Services
+
+Kafka, Elasticsearch and Kibana run in Docker and are reachable from this computer only:
+
+```bash
+./infra/up.sh                                                      # start everything, create the topic and indexes
+docker compose --env-file .env -f infra/docker-compose.yml down    # stop, keep the data
+```
+
+The first run downloads about 3 GB and creates `.env`. Edit that file to store the data on another
+disk.
+
+| Service | Address |
+|---|---|
+| Kafka | `localhost:9092`, topic `bluesky.raw` |
+| Elasticsearch | http://localhost:9200 |
+| Kibana | http://localhost:5601 |
+
+The Elasticsearch indexes come from [serving/mappings/](serving/mappings/). Writing a field that is
+not listed there fails. To add or change a field, edit the file, then recreate the index and write
+its data again:
+
+```bash
+curl -X DELETE localhost:9200/<index>
+./infra/up.sh
+```
+
 ## Crawler
 
 [crawler/crawl_jetstream.py](crawler/crawl_jetstream.py) collects posts, likes, reposts and
@@ -92,7 +119,17 @@ Install [uv](https://docs.astral.sh/uv/), then run:
 ```bash
 uv run crawler/crawl_jetstream.py                         # 60-second trial
 uv run crawler/crawl_jetstream.py --duration 0 --resume   # run continuously, continue from the last run
+uv run crawler/crawl_jetstream.py --duration 0 --resume --kafka    # also send every event to Kafka
 uv run crawler/crawl_jetstream.py --help                  # all options
+```
+
+With `--kafka`, the crawler saves its position only once both the file and Kafka have the events.
+It stops if Kafka is unreachable for a minute; run the same command again to send what is missing.
+
+To count the events per minute for the dashboard, run this in a second terminal:
+
+```bash
+uv run crawler/ingest_metrics.py
 ```
 
 A continuous crawl uses about 5 GB per day. If you only need data to develop against, a few
