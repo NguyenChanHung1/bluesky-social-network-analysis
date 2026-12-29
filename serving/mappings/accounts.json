@@ -1,0 +1,15 @@
+{
+  "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "did": {"type": "keyword"},
+      "pagerank_pct": {"type": "double"},
+      "spread_count": {"type": "long"},
+      "community_id": {"type": "keyword"},
+      "community_name": {"type": "keyword"},
+      "is_kol": {"type": "boolean"},
+      "computed_at": {"type": "date"}
+    }
+  }
+}

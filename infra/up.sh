@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Start Kafka, Elasticsearch and Kibana, and create the Kafka topic. Safe to run again.
+# Start Kafka, Elasticsearch and Kibana, and create the Kafka topic and the Elasticsearch
+# indexes. Safe to run again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,5 +20,15 @@ docker exec bluesky-kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server lo
   --config compression.type=zstd \
   --config retention.ms=21600000 \
   --config segment.ms=3600000
+
+# One index per file in serving/mappings, named after the file. Existing indexes are left alone.
+for file in serving/mappings/*.json; do
+  index=$(basename "$file" .json)
+  if ! curl -sf --head "localhost:9200/$index" >/dev/null; then
+    curl -sS --fail-with-body -X PUT "localhost:9200/$index" \
+      -H 'Content-Type: application/json' --data-binary "@$file"
+    echo " Created index $index."
+  fi
+done
 
 echo "Ready: Kafka localhost:9092, Elasticsearch http://localhost:9200, Kibana http://localhost:5601"

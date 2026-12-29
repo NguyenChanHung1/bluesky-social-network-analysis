@@ -34,7 +34,7 @@ bluesky-social-network-analysis/
 │
 ├── serving/                    # SERVING LAYER: combine both layers, Elasticsearch, Kibana
 │   ├── radar_job.py            # live_posts + accounts + model -> radar_posts
-│   ├── mappings/               # one JSON mapping per index
+│   ├── mappings/             * # field types of each Elasticsearch index, one file per index
 │   └── dashboards/             # exported Kibana dashboards (.ndjson)
 │
 ├── common/                     # shared by all layers
@@ -85,7 +85,7 @@ Rules that keep the modules independent:
 Kafka, Elasticsearch and Kibana run in Docker and are reachable from this computer only:
 
 ```bash
-./infra/up.sh                                                      # start everything, create the topic
+./infra/up.sh                                                      # start everything, create the topic and indexes
 docker compose --env-file .env -f infra/docker-compose.yml down    # stop, keep the data
 ```
 
@@ -97,6 +97,15 @@ disk.
 | Kafka | `localhost:9092`, topic `bluesky.raw` |
 | Elasticsearch | http://localhost:9200 |
 | Kibana | http://localhost:5601 |
+
+The Elasticsearch indexes come from [serving/mappings/](serving/mappings/). Writing a field that is
+not listed there fails. To add or change a field, edit the file, then recreate the index and write
+its data again:
+
+```bash
+curl -X DELETE localhost:9200/<index>
+./infra/up.sh
+```
 
 ## Crawler
 
