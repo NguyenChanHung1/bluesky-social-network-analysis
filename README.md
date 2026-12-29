@@ -13,7 +13,8 @@ rest is the target layout, to be created as each module is built.
 bluesky-social-network-analysis/
 ├── crawler/                    # INGESTION: Jetstream -> files and Kafka
 │   ├── crawl_jetstream.py    * # collect events into compressed files
-│   └── kafka_producer.py     * # send live events to the bluesky.raw topic
+│   ├── kafka_producer.py     * # send live events to the bluesky.raw topic
+│   └── ingest_metrics.py     * # count events per minute, for the dashboard
 │
 ├── speed/                      # SPEED LAYER: Spark Structured Streaming
 │   ├── live_posts_job.py       # entry point: Kafka -> live_posts
@@ -124,6 +125,12 @@ uv run crawler/crawl_jetstream.py --help                  # all options
 
 With `--kafka`, the crawler saves its position only once both the file and Kafka have the events.
 It stops if Kafka is unreachable for a minute; run the same command again to send what is missing.
+
+To count the events per minute for the dashboard, run this in a second terminal:
+
+```bash
+uv run crawler/ingest_metrics.py
+```
 
 A continuous crawl uses about 5 GB per day. If you only need data to develop against, a few
 minutes is enough.
