@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["websockets>=13"]
+# dependencies = ["websockets>=13", "confluent-kafka>=2.6"]
 # ///
 """Crawl real-time Bluesky data through Jetstream.
 
@@ -9,6 +9,8 @@
     uv run crawler/crawl_jetstream.py --duration 0 --resume  # continue from the last run
     uv run crawler/crawl_jetstream.py --duration 0 --resume --since-hours 35
                                        # same, but backfill 35 hours if no cursor is saved
+    uv run crawler/crawl_jetstream.py --duration 0 --resume --kafka
+                                       # also send every event to Kafka (start infra/up.sh first)
 
 Events are stored unmodified, one JSON object per line:
 
@@ -37,6 +39,8 @@ from urllib.parse import urlencode
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+from kafka_producer import EventProducer, KafkaUnavailable
+
 HOSTS = [
     "jetstream2.us-east.bsky.network",
     "jetstream1.us-west.bsky.network",
@@ -51,22 +55,30 @@ REWIND_US = 5_000_000  # rewind on reconnect, because time_us differs between se
 RECV_TIMEOUT = 30  # seconds without any event before the connection is considered dead
 GAP_WARNING = 60  # seconds; the server keeps ~36 hours and silently skips anything older
 MAX_HASHTAGS = 200_000  # bounds the memory used by stats on multi-day runs
-EXIT_DISK_FULL = 3
+EXIT_DISK = 3
+EXIT_KAFKA = 4
 
 
-class DiskFullError(RuntimeError):
+class DiskError(RuntimeError):
     pass
 
 
 class RawWriter:
     """Write gzipped JSONL partitioned by event hour, rotating files.
 
-    The cursor is saved only after a file is fully closed, so after a crash --resume
-    re-reads exactly the events that did not make it into a finished file.
+    The cursor is saved only after a file is fully closed and, with --kafka, after Kafka has
+    stored the same events. After a crash --resume re-reads whatever is not safe in both.
     """
 
-    def __init__(self, out_dir: Path, rotate_seconds: int, min_free_gb: float):
+    def __init__(
+        self,
+        out_dir: Path,
+        rotate_seconds: int,
+        min_free_gb: float,
+        producer: EventProducer | None = None,
+    ):
         self.out_dir = out_dir
+        self.producer = producer
         self.rotate_seconds = rotate_seconds
         self.min_free_bytes = min_free_gb * 1e9
         self.cursor_file = out_dir / "cursor.txt"
@@ -104,7 +116,7 @@ class RawWriter:
 
     def _open(self, time_us: int, hour: int) -> None:
         if shutil.disk_usage(self.out_dir).free < self.min_free_bytes:
-            raise DiskFullError(
+            raise DiskError(
                 f"Less than {self.min_free_bytes / 1e9:.0f} GB free "
                 f"on the disk holding {self.out_dir}, stopping"
             )
@@ -126,6 +138,8 @@ class RawWriter:
         self.files_written += 1
         self.compressed_bytes += self.path.stat().st_size
 
+        if self.producer:
+            self.producer.flush()  # raises if Kafka is missing an event: keep the old cursor
         tmp = self.cursor_file.with_suffix(".tmp")
         tmp.write_text(str(self.last_time_us))
         tmp.replace(self.cursor_file)
@@ -237,8 +251,7 @@ async def crawl(args, writer: RawWriter, stats: Stats, cursor: int | None) -> No
                     try:
                         event = json.loads(raw)
                         time_us = event["time_us"]
-                        stats.add(event, len(raw.encode()))
-                    except (ValueError, KeyError, TypeError, AttributeError) as e:
+                    except (ValueError, KeyError, TypeError) as e:
                         stats.bad_messages += 1
                         print(f"Skipping bad message ({e!r}): {raw[:200]}", flush=True)
                         continue
@@ -251,11 +264,18 @@ async def crawl(args, writer: RawWriter, stats: Stats, cursor: int | None) -> No
                                 f"after cursor {start}",
                                 flush=True,
                             )
-                    writer.write(raw, time_us)
+                    try:
+                        writer.write(raw, time_us)
+                    except OSError as e:  # not a connection problem: reconnecting cannot help
+                        raise DiskError(f"Cannot write to {writer.out_dir}: {e}") from e
+                    if writer.producer:
+                        writer.producer.send(raw, event)
+                    try:
+                        stats.add(event, len(raw.encode()))
+                    except (KeyError, TypeError, AttributeError):
+                        pass  # an unusual record: stored like any other, only not counted fully
                     cursor = time_us
                     backoff = 1
-        except DiskFullError:
-            raise
         except (OSError, TimeoutError, WebSocketException) as e:
             print(f"Lost connection to {host}: {e!r}. Retrying in {backoff}s", flush=True)
         attempt += 1
@@ -271,7 +291,12 @@ async def report(stats: Stats, interval: int) -> None:
 
 
 async def main(args) -> None:
-    writer = RawWriter(args.out, args.rotate, args.min_free_gb)
+    try:
+        producer = EventProducer(args.kafka) if args.kafka else None
+    except KafkaUnavailable as e:
+        print(e, flush=True)
+        sys.exit(EXIT_KAFKA)
+    writer = RawWriter(args.out, args.rotate, args.min_free_gb, producer)
     stats = Stats()
     cursor = writer.load_cursor() if args.resume else None
     if args.resume and cursor is None:
@@ -284,18 +309,24 @@ async def main(args) -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, crawler.cancel)
+    exit_code = 0
     try:
-        async with asyncio.timeout(args.duration or None):
-            await crawler
-    except (TimeoutError, asyncio.CancelledError):
-        pass  # duration elapsed or stopped by the user
-    except DiskFullError as e:
-        print(e, flush=True)
-        sys.exit(EXIT_DISK_FULL)
-    finally:
-        reporter.cancel()
-        writer.close()
-        print(stats.summary(writer))
+        try:
+            async with asyncio.timeout(args.duration or None):
+                await crawler
+        except (TimeoutError, asyncio.CancelledError):
+            pass  # duration elapsed or stopped by the user
+        finally:
+            reporter.cancel()
+            writer.close()
+    except (DiskError, OSError) as e:
+        print(f"Stopped: {e}", flush=True)
+        exit_code = EXIT_DISK
+    except KafkaUnavailable as e:
+        print(f"Stopped: {e}. Once Kafka is back, --resume sends the missing events", flush=True)
+        exit_code = EXIT_KAFKA
+    print(stats.summary(writer))
+    sys.exit(exit_code)
 
 
 def parse_args():
@@ -314,6 +345,13 @@ def parse_args():
     )
     p.add_argument(
         "--min-free-gb", type=float, default=10, help="stop when free disk space drops below this"
+    )
+    p.add_argument(
+        "--kafka",
+        nargs="?",
+        const="localhost:9092",
+        metavar="SERVERS",
+        help="also send events to Kafka (default address: localhost:9092)",
     )
     p.add_argument("--log-every", type=int, default=10, help="seconds between progress lines")
     p.add_argument("--collections", nargs="+", default=COLLECTIONS)
