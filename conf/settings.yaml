@@ -1,0 +1,12 @@
+# Paths are relative to the lake root. Use parquet for local test inputs.
+lake: data/lake
+inputs:
+  training_examples:
+    path: gold/training_examples
+    format: delta
+  accounts:
+    path: gold/accounts
+    format: delta
+
+repost_window_minutes: 30
+outcome_hours: 6

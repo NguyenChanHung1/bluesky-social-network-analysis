@@ -28,10 +28,10 @@ bluesky-social-network-analysis/
 │   └── graph/                  # PageRank, spread counts, communities -> accounts
 │
 ├── ml/                         # MODEL: trained in the batch layer, applied in the serving layer
-│   ├── features.py             # the only feature code, for training and live scoring
-│   ├── ranker.py               # score(): called by serving/radar_job.py
-│   ├── train.py
-│   └── evaluate.py             # comparison with the simple rankings
+│   ├── features.py           * # the only feature code, for training and live scoring
+│   ├── ranker.py             * # score(): called by serving/radar_job.py
+│   ├── train.py              * # daily training and model_eval publication
+│   └── evaluate.py           * # comparison with the simple rankings
 │
 ├── serving/                    # SERVING LAYER: combine both layers, Elasticsearch, Kibana
 │   ├── radar_job.py            # live_posts + accounts + model -> radar_posts
@@ -46,7 +46,7 @@ bluesky-social-network-analysis/
 │
 ├── orchestration/              # daily script that runs the batch jobs in order
 ├── infra/                    * # docker-compose.yml, service settings, topic and index creation
-├── conf/                       # settings.yaml: radar thresholds, topic, table and index names
+├── conf/                     * # settings.yaml: lake inputs and time windows
 ├── notebooks/                  # exploration only, never imported by a job
 ├── tests/
 │   ├── unit/                   # functions tested on small DataFrames
@@ -107,6 +107,11 @@ its data again:
 curl -X DELETE localhost:9200/<index>
 ./infra/up.sh
 ```
+
+## Post ranker
+
+See [ml/README.md](ml/README.md) for the scoring function used by B, the daily job
+scheduled by C and the offline tests. The tests run without Kafka, Delta tables or Elasticsearch.
 
 ## Crawler
 
