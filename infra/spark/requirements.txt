@@ -1,0 +1,6 @@
+pyspark==4.0.1
+delta-spark==4.0.0
+pytest==9.0.2
+numpy>=1.26,<3
+PyYAML>=6,<7
+elasticsearch>=9,<10
