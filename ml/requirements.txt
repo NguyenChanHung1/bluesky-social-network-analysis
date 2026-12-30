@@ -1,5 +1,6 @@
-pyspark>=4.0,<4.1
-delta-spark>=4.0,<4.1
+# Match the versions in the shared Spark image.
+pyspark==4.0.1
+delta-spark==4.0.0
 numpy>=1.26,<3
 PyYAML>=6,<7
 elasticsearch>=9,<10

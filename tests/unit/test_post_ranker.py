@@ -2,10 +2,12 @@
 
 import json
 import math
+import os
 import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -13,20 +15,54 @@ from pyspark.sql import functions as F
 from ml.evaluate import evaluate
 from ml.features import FEATURES, build_features
 from ml.ranker import score
-from ml.train import documents, split_days, train_day
+from ml.train import documents, parse_args, split_days, start_spark, train_day
+
+
+class TrainingCliTests(unittest.TestCase):
+    @patch.object(SparkSession.Builder, "getOrCreate")
+    @patch("delta.configure_spark_with_delta_pip", side_effect=lambda builder: builder)
+    def test_only_resolve_delta_for_an_unbundled_delta_input(self, resolve, start):
+        inputs = {"accounts": {"format": "delta"}}
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, SPARK_HOME=home):
+            start_spark({"accounts": {"format": "parquet"}}, home)
+            resolve.assert_not_called()
+            start_spark(inputs, home)
+            resolve.assert_called_once()
+            jars = Path(home) / "jars"
+            jars.mkdir()
+            for name in ("delta-spark_2.13-4.0.0.jar", "delta-storage-4.0.0.jar"):
+                (jars / name).touch()
+            resolve.reset_mock()
+            start_spark(inputs, home)
+            resolve.assert_not_called()
+            self.assertEqual(start.call_count, 3)
+
+    def test_compose_url_only_used_when_publishing_is_requested(self):
+        day = ["--test-day", "2026-12-27"]
+        with patch.dict(os.environ, ELASTICSEARCH_URL="http://elasticsearch:9200"):
+            self.assertIsNone(parse_args(day).elasticsearch)
+            self.assertEqual(
+                parse_args(day + ["--elasticsearch"]).elasticsearch, "http://elasticsearch:9200"
+            )
+            explicit = parse_args(day + ["--elasticsearch", "http://localhost:9201"])
+            self.assertEqual(explicit.elasticsearch, "http://localhost:9201")
 
 
 class RankerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        warehouse = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(warehouse.cleanup)
         cls.spark = (
             SparkSession.builder.master("local[2]")
             .appName("ranker-tests")
+            .config("spark.sql.warehouse.dir", Path(warehouse.name).as_uri())
             .config("spark.sql.session.timeZone", "UTC")
             .config("spark.ui.enabled", "false")
             .config("spark.sql.shuffle.partitions", 2)
             .getOrCreate()
         )
+        cls.addClassCleanup(cls.spark.stop)
         cls.spark.sparkContext.setLogLevel("ERROR")
         cls.posts = cls.spark.sql("""
             SELECT timestamp '2026-12-27 12:00:00' snapshot_ts,
@@ -51,10 +87,6 @@ class RankerTests(unittest.TestCase):
             ('did:plc:a', 90D, 1L, '1', timestamp '2026-12-28 00:00:00')
             AS accounts(did, pagerank_pct, spread_count, community_id, computed_at)
         """)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.spark.stop()
 
     def earlier_posts(self, days):
         return self.posts.selectExpr(

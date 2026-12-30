@@ -2,9 +2,12 @@
 
 import argparse
 import json
+import os
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import pyspark
 from pyspark.ml.classification import LogisticRegression
 from pyspark.ml.feature import VectorAssembler
 from pyspark.sql import DataFrame, SparkSession
@@ -65,20 +68,24 @@ def train_day(
     return model, evaluate(predict(labelled(test), model))
 
 
-def start_spark(inputs: dict) -> SparkSession:
-    builder = SparkSession.builder.appName("post-ranker").config(
-        "spark.sql.session.timeZone", "UTC"
+def start_spark(inputs: dict, warehouse: str) -> SparkSession:
+    builder = (
+        SparkSession.builder.appName("post-ranker")
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.warehouse.dir", Path(warehouse).as_uri())
     )
     if any(spec["format"] == "delta" for spec in inputs.values()):
-        from delta import configure_spark_with_delta_pip
-
-        builder = configure_spark_with_delta_pip(
-            builder.config(
-                "spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension"
-            ).config(
-                "spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog"
-            )
+        builder = builder.config(
+            "spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension"
+        ).config(
+            "spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog"
         )
+        # The shared Spark image ships the jars. Only plain pip installs need Maven.
+        jars = Path(os.environ.get("SPARK_HOME", Path(pyspark.__file__).parent)) / "jars"
+        if not (any(jars.glob("delta-spark_*.jar")) and any(jars.glob("delta-storage-*.jar"))):
+            from delta import configure_spark_with_delta_pip
+
+            builder = configure_spark_with_delta_pip(builder)
     return builder.getOrCreate()
 
 
@@ -97,19 +104,18 @@ def main(args):
     settings = read_settings(args.settings)
     lake = Path(settings["lake"])
     inputs = {key: settings["inputs"][key] for key in ("training_examples", "accounts")}
-    spark = start_spark(inputs)
 
-    def read(name):
-        spec = inputs[name]
-        return spark.read.format(spec["format"]).load(str(lake / spec["path"]))
+    # Compose mounts the repository read-only. Keep Spark's warehouse outside it.
+    with TemporaryDirectory() as warehouse, start_spark(inputs, warehouse) as spark:
 
-    try:
+        def read(name):
+            spec = inputs[name]
+            return spark.read.format(spec["format"]).load(str(lake / spec["path"]))
+
         model, metrics = train_day(
             read("training_examples"), read("accounts"), args.test_day, settings
         )
         actions = documents(metrics)
-    finally:
-        spark.stop()
 
     if not actions:
         raise SystemExit("No test snapshots on this UTC day. No model published.")
@@ -131,9 +137,19 @@ def main(args):
             bulk(es, actions)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test-day", required=True, type=date.fromisoformat, metavar="YYYY-MM-DD")
     parser.add_argument("--settings", type=Path, default=SETTINGS)
-    parser.add_argument("--elasticsearch", help="Publish metrics to this URL if supplied")
-    main(parser.parse_args())
+    parser.add_argument(
+        "--elasticsearch",
+        nargs="?",
+        const=os.environ.get("ELASTICSEARCH_URL", "http://localhost:9200"),
+        metavar="URL",
+        help="Publish metrics to URL (defaults to ELASTICSEARCH_URL or http://localhost:9200)",
+    )
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    main(parse_args())
