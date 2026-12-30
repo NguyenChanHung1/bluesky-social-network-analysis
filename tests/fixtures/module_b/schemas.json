@@ -1,0 +1,50 @@
+{
+  "live_posts": {"type": "struct", "fields": [
+    {"name": "snapshot_ts", "type": "timestamp", "nullable": false, "metadata": {}},
+    {"name": "post_uri", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "author_did", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "created_at", "type": "timestamp", "nullable": false, "metadata": {}},
+    {"name": "lang", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "text_length", "type": "integer", "nullable": false, "metadata": {}},
+    {"name": "is_reply", "type": "boolean", "nullable": false, "metadata": {}},
+    {"name": "is_quote", "type": "boolean", "nullable": false, "metadata": {}},
+    {"name": "reposts", "nullable": false, "metadata": {}, "type": {
+      "type": "array", "containsNull": false, "elementType": {"type": "struct", "fields": [
+        {"name": "did", "type": "string", "nullable": false, "metadata": {}},
+        {"name": "ts", "type": "timestamp", "nullable": false, "metadata": {}},
+        {"name": "via_did", "type": "string", "nullable": true, "metadata": {}}
+      ]}}},
+    {"name": "text", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "reposts_now", "type": "integer", "nullable": false, "metadata": {}},
+    {"name": "reposts_30m", "type": "integer", "nullable": false, "metadata": {}}
+  ]},
+  "accounts": {"type": "struct", "fields": [
+    {"name": "did", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "pagerank_pct", "type": "double", "nullable": false, "metadata": {}},
+    {"name": "spread_count", "type": "long", "nullable": false, "metadata": {}},
+    {"name": "community_id", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "community_name", "type": "string", "nullable": true, "metadata": {}},
+    {"name": "is_kol", "type": "boolean", "nullable": false, "metadata": {}},
+    {"name": "computed_at", "type": "timestamp", "nullable": false, "metadata": {}}
+  ]},
+  "scores": {"type": "struct", "fields": [
+    {"name": "post_uri", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "score", "type": "double", "nullable": false, "metadata": {}}
+  ]},
+  "radar_posts": {"type": "struct", "fields": [
+    {"name": "rank", "type": "integer", "nullable": false, "metadata": {}},
+    {"name": "post_uri", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "post_url", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "text", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "author_did", "type": "string", "nullable": false, "metadata": {}},
+    {"name": "created_at", "type": "timestamp", "nullable": false, "metadata": {}},
+    {"name": "score", "type": "double", "nullable": false, "metadata": {}},
+    {"name": "reposts_now", "type": "integer", "nullable": false, "metadata": {}},
+    {"name": "reposts_30m", "type": "integer", "nullable": false, "metadata": {}},
+    {"name": "community_name", "type": "string", "nullable": true, "metadata": {}},
+    {"name": "top_reposters", "nullable": false, "metadata": {}, "type": {
+      "type": "array", "elementType": "string", "containsNull": false}},
+    {"name": "snapshot_ts", "type": "timestamp", "nullable": false, "metadata": {}},
+    {"name": "updated_at", "type": "timestamp", "nullable": false, "metadata": {}}
+  ]}
+}
