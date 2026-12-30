@@ -56,6 +56,31 @@ to preserve the training features. An empty table with this schema is fine. Acco
 absent from the selected version contribute zero. If B passes its smaller projection,
 the last two features default to zero.
 
+### Check the boundary between B and E
+
+With Module B through B-005 in the same checkout, run the integration test in the
+shared image. It checks B's expected scores and radar order before and after replaying
+the raw events. It also checks a model with known weights against both account schemas.
+
+```bash
+docker compose -f infra/docker-compose.yml run --rm --no-deps spark \
+  python -m pytest -p no:cacheprovider -rs tests/integration/test_ranker_contract.py
+```
+
+The test skips if B's parser and post state are absent. Before merging branches, use
+the local setup above and put a copy of B's code and fixtures on the Python path.
+These commands leave the current branch untouched.
+
+```bash
+git fetch origin
+mkdir -p data
+git archive --format=zip --output=data/b-ranker.zip origin/jayce/B-speed-layer-radar \
+  speed tests/fixtures/module_b
+uv run python -m zipfile -e data/b-ranker.zip data/b-ranker
+PYTHONPATH=data/b-ranker PYSPARK_PYTHON=python uv run python -m unittest discover \
+  -s tests/integration -p test_ranker_contract.py -v
+```
+
 ## Daily training after C and D
 
 After C and D finish, choose a UTC evaluation day with known six-hour outcomes.
@@ -100,3 +125,16 @@ uv run python -m ml.train --settings data/ranker-sample/settings.yaml --test-day
 This writes synthetic Parquet inputs and a model under `data/ranker-sample/`.
 The expected output is 72 metrics for 100 posts per snapshot. The labels are made
 up to exercise the pipeline. Leave off `--elasticsearch` to keep these results local.
+
+## Measure live scoring
+
+After the smoke test, run the following command with the dated model directory.
+
+```bash
+uv run python -m tests.integration.benchmark_ranker data/ranker-sample/models/post_ranker/2026-12-27
+```
+
+This builds a synthetic snapshot of 28,000 posts with nine reposts each and 680,000
+account profiles. Timing starts with cached inputs and includes collecting all scores.
+The command checks for one finite score per URI and fails at 60 seconds or more.
+It excludes Spark startup, Delta reads and publishing the radar to Elasticsearch.
