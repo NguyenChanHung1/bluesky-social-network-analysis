@@ -12,15 +12,19 @@ TABLE = "speed/live_posts"  # inside LAKE
 RETENTION = "interval 1 days"  # how long VACUUM keeps the files of a replaced snapshot
 
 
-def write_live_posts(state: DataFrame, lake: str) -> None:
+def write_live_posts(state: DataFrame, lake: str, transaction: dict[str, str] | None = None) -> None:
     """Replace the whole table, also when no post qualifies: the table is then empty.
 
     `state` is a result of merge_events, in a UTC session with the Delta extension. Spark reads it
     several times, so it must be stored or checkpointed. There must be only one writer.
+
+    `transaction` holds the Delta options txnAppId and txnVersion. Delta then ignores the call if
+    that application has already published this version or a later one.
     """
     (
         live_posts(state).write.format("delta").mode("overwrite")
         # Delta uses this only when the write creates the table.
         .option("delta.deletedFileRetentionDuration", RETENTION)
+        .options(**(transaction or {}))
         .save(f"{lake}/{TABLE}")
     )
