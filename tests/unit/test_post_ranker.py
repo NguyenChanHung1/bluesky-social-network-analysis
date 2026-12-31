@@ -15,10 +15,41 @@ from pyspark.sql import functions as F
 from ml.evaluate import evaluate
 from ml.features import FEATURES, build_features
 from ml.ranker import score
-from ml.train import documents, parse_args, split_days, start_spark, train_day
+from ml.train import (
+    documents,
+    parse_args,
+    publish_model,
+    split_days,
+    start_spark,
+    train_day,
+)
 
 
 class TrainingCliTests(unittest.TestCase):
+    def test_incomplete_day_never_hides_the_previous_model(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lake = Path(folder)
+            old = publish_model(lake, date(2026, 12, 26), {"intercept": 1.0})
+            with (
+                patch.object(Path, "write_text", side_effect=OSError("disk full")),
+                self.assertRaises(OSError),
+            ):
+                publish_model(lake, date(2026, 12, 27), {"intercept": 2.0})
+            self.assertEqual(list(old.parent.iterdir()), [old])
+            self.assertEqual(json.loads((old / "model.json").read_text()), {"intercept": 1.0})
+
+    def test_same_day_retry_preserves_valid_model_on_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lake, day = Path(folder), date(2026, 12, 27)
+            directory = publish_model(lake, day, {"intercept": 1.0})
+            path = directory / "model.json"
+            with self.assertRaises(ValueError):
+                publish_model(lake, day, {"intercept": math.nan})
+            self.assertEqual(json.loads(path.read_text()), {"intercept": 1.0})
+            publish_model(lake, day, {"intercept": 2.0})
+            self.assertEqual(json.loads(path.read_text()), {"intercept": 2.0})
+            self.assertEqual(list(directory.iterdir()), [path])
+
     @patch.object(SparkSession.Builder, "getOrCreate")
     @patch("delta.configure_spark_with_delta_pip", side_effect=lambda builder: builder)
     def test_only_resolve_delta_for_an_unbundled_delta_input(self, resolve, start):

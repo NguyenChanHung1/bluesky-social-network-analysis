@@ -100,6 +100,26 @@ def documents(metrics: DataFrame) -> list[dict]:
     ]
 
 
+def publish_model(lake: Path, day: date, model: dict) -> Path:
+    """Expose a complete model to the radar, including on the first run of a day."""
+    payload = json.dumps(model, allow_nan=False, indent=2)
+    root = lake / "models" / "post_ranker"
+    root.mkdir(parents=True, exist_ok=True)
+    directory = root / day.isoformat()
+    # B selects the newest dated directory. Stage on the same filesystem under
+    # a name B ignores, then rename the whole day or replace a same-day model.
+    with TemporaryDirectory(dir=root, prefix=".pending-") as temp:
+        staged = Path(temp) / directory.name
+        staged.mkdir()
+        model_file = staged / "model.json"
+        model_file.write_text(payload, encoding="utf-8")
+        if directory.is_dir():
+            model_file.replace(directory / "model.json")
+        else:
+            staged.rename(directory)
+    return directory
+
+
 def main(args):
     settings = read_settings(args.settings)
     lake = Path(settings["lake"])
@@ -119,11 +139,7 @@ def main(args):
 
     if not actions:
         raise SystemExit("No test snapshots on this UTC day. No model published.")
-    directory = lake / "models" / "post_ranker" / args.test_day.isoformat()
-    directory.mkdir(parents=True, exist_ok=True)
-    temp = directory / "model.json.tmp"
-    temp.write_text(json.dumps(model, allow_nan=False, indent=2), encoding="utf-8")
-    temp.replace(directory / "model.json")
+    directory = publish_model(lake, args.test_day, model)
     print(f"Saved model to {directory}")
     for action in actions:
         print(json.dumps(action["_source"]))
