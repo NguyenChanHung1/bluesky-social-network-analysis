@@ -1,9 +1,24 @@
-"""Publish a radar list for each new live_posts snapshot, with the latest accounts and model.
+"""Radar job: publish a radar list for each new live_posts snapshot, with the latest accounts.
 
-The readers, the scorer, the publisher and the clock are given by the caller. Without accounts,
-community_name is null; without a scorer or a model folder, the score is reposts_30m. The publisher
-for Elasticsearch is RadarWriter, in radar_writer.py. Not here yet: the real Delta readers,
-ml/ranker.py and the 5 minute loop.
+Run inside the shared Spark image (see speed/README.md), from the repository root, beside the speed
+job and in its own process:
+
+    python -m serving.radar_job --lake /workspace/data/lake
+
+The speed job sets the rhythm: this one looks for a new version of live_posts every 10 seconds. While
+the table does not exist yet, it waits. One JSON line is printed per version read:
+
+  live_posts_version       version of the Delta table
+  published                number of posts published, or null if its snapshot_ts was already published
+  snapshot_ts, updated_at  as in radar_posts; null when no post was published
+
+If Elasticsearch fails, the job says so on stderr and tries again at the next poll. Any other error
+stops it: a table that cannot be read is not a missing table.
+
+In RadarJob, the readers, the scorer, the publisher and the clock are given by the caller. Without
+accounts, community_name is null; without a scorer or a model folder, the score is reposts_30m. The
+publisher for Elasticsearch is RadarWriter, in radar_writer.py. Not here yet: ml/ranker.py, so the
+command line always uses reposts_30m.
 
 Choices local to Module B, to verify with D and E at B-013:
   new snapshot    one whose snapshot_ts differs from the last list published
@@ -15,20 +30,31 @@ Choices local to Module B, to verify with D and E at B-013:
                   list stays, and the next call tries again. Only a missing model uses reposts_30m
   retry           each attempt reads the accounts and calls score() again
 """
+import argparse
+import json
+import os
 import re
+import sys
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from pyspark.sql import DataFrame
+from elasticsearch import ApiError, Elasticsearch, TransportError
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from serving.radar_transform import (MODEL_COLUMNS, attach_scores, check_scores, empty_accounts,
                                      fallback_scores, latest_accounts, rank_posts, select_scores)
+from serving.radar_writer import INDEX, PublicationError, RadarWriter
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 EMPTY = "empty"  # stands for the snapshot_ts of a snapshot without rows
+LIVE_POSTS = "speed/live_posts"  # inside LAKE, written by the speed job
+ACCOUNTS = "gold/accounts"  # inside LAKE, written by D
+POLL_SECONDS = 10
 
 
 def _utc_now() -> datetime:
@@ -154,3 +180,96 @@ class RadarJob:
         rows = select_scores(scores).collect()
         check_scores(post_uris, rows)
         return attach_scores(posts, rows)
+
+
+def create_session(warehouse: str) -> SparkSession:
+    """`warehouse` must be writable, unlike the default, which is inside the repository."""
+    return (
+        SparkSession.builder.appName("radar")
+        .config("spark.sql.warehouse.dir", warehouse)
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+        .getOrCreate()
+    )
+
+
+def latest_version(table: str) -> int | None:
+    """Version of the last commit of a Delta table in a local folder, or None without any commit.
+
+    Only the names in its log are read, so polling costs no Spark job. A log that exists but cannot
+    be listed raises an error.
+    """
+    try:
+        names = os.listdir(Path(table) / "_delta_log")
+    except FileNotFoundError:
+        return None
+    return max((int(name[:20]) for name in names if re.fullmatch(r"[0-9]{20}\.json", name)),
+               default=None)
+
+
+def read_version(spark: SparkSession, table: str, version: int) -> DataFrame:
+    """Read one version, so that a commit made meanwhile cannot mix two snapshots."""
+    return spark.read.format("delta").option("versionAsOf", version).load(table)
+
+
+def follow(spark: SparkSession, lake: str, publish: Callable[[list[dict]], None]) -> None:
+    """Publish a list for each new snapshot of `lake`, until the process is stopped."""
+    posts_table, accounts_table = f"{lake}/{LIVE_POSTS}", f"{lake}/{ACCOUNTS}"
+    version = done = None
+
+    def read_accounts() -> DataFrame | None:
+        current = latest_version(accounts_table)
+        return None if current is None else read_version(spark, accounts_table, current)
+
+    def publish_and_report(documents: list[dict]) -> None:
+        publish(documents)
+        first = documents[0]["_source"] if documents else {}
+        _report(version, len(documents), first.get("snapshot_ts"), first.get("updated_at"))
+
+    job = RadarJob(lambda: read_version(spark, posts_table, version), publish_and_report,
+                   read_accounts=read_accounts)
+    if latest_version(posts_table) is None:
+        print(f"waiting for {posts_table}: the speed job has not published yet",
+              file=sys.stderr, flush=True)
+    while True:
+        version = latest_version(posts_table)
+        if version is not None and version != done:
+            try:
+                if not job.run_once():
+                    _report(version, None, None, None)
+                done = version
+            except (ApiError, TransportError, PublicationError) as error:
+                # Only the type for the first two: their message can quote the text of a post.
+                reason = error if isinstance(error, PublicationError) else type(error).__name__
+                print(f"version {version} not published, trying again: {reason}",
+                      file=sys.stderr, flush=True)
+        time.sleep(POLL_SECONDS)
+
+
+def _report(version: int, published: int | None, snapshot_ts: str | None,
+            updated_at: str | None) -> None:
+    print(json.dumps({"live_posts_version": version, "published": published,
+                      "snapshot_ts": snapshot_ts, "updated_at": updated_at}), flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Publish radar_posts from live_posts.")
+    parser.add_argument("--lake", required=True, help="local folder of the Delta tables")
+    parser.add_argument("--elasticsearch-url",
+                        default=os.environ.get("ELASTICSEARCH_URL", "http://localhost:9200"))
+    parser.add_argument("--index", default=INDEX,
+                        help="an existing index with the mapping of radar_posts")
+    args = parser.parse_args()
+
+    with (TemporaryDirectory() as warehouse,
+          Elasticsearch(args.elasticsearch_url, request_timeout=30) as es):
+        spark = create_session(warehouse)
+        try:
+            follow(spark, args.lake, RadarWriter(es, args.index))
+        finally:
+            spark.stop()
+
+
+if __name__ == "__main__":
+    main()

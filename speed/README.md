@@ -1,7 +1,7 @@
 # Speed layer
 
-Module B of [PLAN.md](../PLAN.md). The parts of the speed job exist, but
-`live_posts_job.py` does not store events or publish snapshots yet.
+Module B of [PLAN.md](../PLAN.md): the speed job, `speed/live_posts_job.py`, and the radar job,
+`serving/radar_job.py`. The radar job does not call the model of E yet: it ranks by `reposts_30m`.
 
 ## Runtime
 
@@ -43,6 +43,58 @@ docker compose -f infra/docker-compose.yml run --rm --no-deps spark \
 
 They use only temporary folders and need no broker. They do not show that Spark can read from
 Kafka: that needs the running service.
+
+## Run the two jobs
+
+Start the services with `./infra/up.sh`, then each job in its own terminal, with the `mkdir` and
+`export` lines above:
+
+```bash
+docker compose -f infra/docker-compose.yml run --rm --no-deps spark \
+  python -m speed.live_posts_job --lake /workspace/data/lake \
+  --checkpoint /workspace/data/checkpoints/live_posts
+```
+
+```bash
+docker compose -f infra/docker-compose.yml run --rm --no-deps spark \
+  python -m serving.radar_job --lake /workspace/data/lake
+```
+
+They can start in any order. The speed job publishes `live_posts` every 5 minutes while events
+arrive. The radar job looks for a new version every 10 seconds and replaces the list in
+`radar_posts`. Each prints one JSON line per batch or version.
+
+| Situation | What happens |
+|---|---|
+| `live_posts` does not exist yet | The radar job waits |
+| `LAKE/gold/accounts` does not exist | `community_name` is null, and `top_reposters` holds the first three |
+| A new version has the same `snapshot_ts` | The list is not published again |
+| Elasticsearch does not answer | The radar job tries again at the next poll |
+| The speed job restarts | It continues from the Kafka offsets of its checkpoint |
+| The radar job restarts | It publishes the current snapshot again, with a new `updated_at` |
+
+### Check the whole pipeline
+
+`tests/integration/test_b_pipeline.py` runs both command lines against real services, without
+accounts or model. It needs an empty `bluesky.raw` topic with 6 partitions, and refuses to run
+otherwise: **use a disposable broker, never the one that receives the crawl.** It also needs
+`confluent_kafka`, which the shared image does not contain. The lake is temporary, and the index has
+its own name and is deleted at the end. In an environment with both:
+
+```bash
+KAFKA_BOOTSTRAP_SERVERS=<broker> ELASTICSEARCH_URL=<url> \
+  python -m pytest -p no:cacheprovider -rP tests/integration/test_b_pipeline.py
+```
+
+It takes 16 to 22 minutes, because it waits for three real 5-minute triggers. It compares every row
+of `live_posts` and every document of `radar_posts` with expected values: after each batch, after the
+same events are sent twice, and after both jobs restart with events sent while they were down. It
+does not test real accounts or a model, a crash in the middle of a batch (see
+`test_b_recovery.py`), an Elasticsearch outage, or the real volume of events.
+
+So that both jobs fit in 2 CPUs and 4 GB, the test adds Spark options to `PYSPARK_SUBMIT_ARGS`: a
+smaller heap and fewer tasks (`SMALL` in the test file). The commands above do not use them, so the
+durations it prints are not those of the jobs with their normal options.
 
 ## Snapshots of `live_posts`
 
