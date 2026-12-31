@@ -1,11 +1,14 @@
 """Publish a radar list for each new live_posts snapshot, with the latest accounts and model.
 
 The readers, the scorer, the publisher and the clock are given by the caller. Without accounts,
-community_name is null; without a scorer or a model folder, the score is reposts_30m. Not here yet:
-the real Delta readers, ml/ranker.py, the Elasticsearch publisher and the 5 minute loop.
+community_name is null; without a scorer or a model folder, the score is reposts_30m. The publisher
+for Elasticsearch is RadarWriter, in radar_writer.py. Not here yet: the real Delta readers,
+ml/ranker.py and the 5 minute loop.
 
 Choices local to Module B, to verify with D and E at B-013:
   new snapshot    one whose snapshot_ts differs from the last list published
+  failed publish  it may have changed part of the list, so the next snapshot is published even if it
+                  is the last one published, until a publication succeeds
   empty snapshot  has no snapshot_ts: it publishes an empty list once, then is skipped while it lasts
   restart         the last published snapshot is kept in memory only, so a restart publishes again
   bad scores      an error in score(), or a result that breaks its contract, is raised: the previous
@@ -100,28 +103,35 @@ class RadarJob:
         self._score = score
         self._model_root = model_root
         self._published = None  # nothing published yet: differs from any snapshot, even EMPTY
+        self._incomplete = False  # True from the start of a publication until it succeeds
 
     def run_once(self) -> bool:
-        """Publish the current snapshot if it is new. Return whether a list was published."""
+        """Publish the current snapshot if it is new, or if the last publication failed.
+
+        Return whether a list was published.
+        """
         # Cached, so that the model, the checks and the ranking see the same rows.
         with _cached(self._read_posts()) as posts:
             # Microseconds, because the datetimes of collect() depend on the local time zone.
             keys = posts.select("post_uri", F.unix_micros("snapshot_ts").alias("micros")).collect()
             snapshot = keys[0]["micros"] if keys else EMPTY
-            if snapshot == self._published:
+            if snapshot == self._published and not self._incomplete:
                 return False
             rows = self._rank(posts, [key["post_uri"] for key in keys]) if keys else []
 
         updated_at = _utc_text(self._clock())
-        self._publish([
+        documents = [
             {"_id": str(row["rank"]), "_source": {
                 **row,
                 "created_at": _from_micros(row["created_at"]),
                 "snapshot_ts": _from_micros(row["snapshot_ts"]),
                 "updated_at": updated_at}}
-            for row in rows])
-        # Only now: if publishing raised, the next call tries this snapshot again.
+            for row in rows]
+        # If publishing raises, the list can be a mix: the next call publishes whatever is current.
+        self._incomplete = True
+        self._publish(documents)
         self._published = snapshot
+        self._incomplete = False
         return True
 
     def _rank(self, posts: DataFrame, post_uris: list[str]) -> list[dict]:
