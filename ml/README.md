@@ -56,18 +56,45 @@ to preserve the training features. An empty table with this schema is fine. Acco
 absent from the selected version contribute zero. If B passes its smaller projection,
 the last two features default to zero.
 
-### Check the boundary between B and E
+### Connect B's radar job
 
-With Module B through B-005 in the same checkout, run the integration test in the
-shared image. It checks B's expected scores and radar order before and after replaying
-the raw events. It also checks a model with known weights against both account schemas.
+At B-012 (`519d419`), `RadarJob` accepts E's scorer but the command in
+`serving/radar_job.py` still omits it. With both modules available, pass `score` and
+`model_root` when constructing `RadarJob` in `follow()`. Keep the existing readers
+and publisher.
+
+```python
+from pathlib import Path
+from ml.ranker import score
+
+job = RadarJob(
+    lambda: read_version(spark, posts_table, version),
+    publish_and_report,
+    read_accounts=read_accounts,
+    score=score,
+    model_root=Path(lake) / "models" / "post_ranker",
+)
+```
+
+B selects the latest dated directory for each new snapshot. Without a model, B uses
+`reposts_30m`. Training stages the file outside dated directories and renames the
+finished directory into place. Rerunning a day replaces only its finished file.
+An interrupted write leaves the previous model available.
+
+### Test the connection
+
+With B-012 and E in the same checkout, run the integration test in the shared image.
+It uses B's parser, aggregation and `RadarJob` with an in-memory publisher. It checks
+the fallback documents, replay suppression and the switch to a fitted model on the
+next snapshot. The model learns a synthetic quote signal to make the change in
+ranking predictable. The test also covers both account schemas.
 
 ```bash
 docker compose -f infra/docker-compose.yml run --rm --no-deps spark \
   python -m pytest -p no:cacheprovider -rs tests/integration/test_ranker_contract.py
 ```
 
-The test skips if B's parser and post state are absent. Before merging branches, use
+The test skips when B's modules are absent. Before merging branches, use
 the local setup above and put a copy of B's code and fixtures on the Python path.
 These commands leave the current branch untouched.
 
@@ -75,7 +102,7 @@ These commands leave the current branch untouched.
 git fetch origin
 mkdir -p data
 git archive --format=zip --output=data/b-ranker.zip origin/jayce/B-speed-layer-radar \
-  speed tests/fixtures/module_b
+  speed serving tests/fixtures/module_b
 uv run python -m zipfile -e data/b-ranker.zip data/b-ranker
 PYTHONPATH=data/b-ranker PYSPARK_PYTHON=python uv run python -m unittest discover \
   -s tests/integration -p test_ranker_contract.py -v

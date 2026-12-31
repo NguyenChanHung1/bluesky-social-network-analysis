@@ -1,24 +1,29 @@
 """Run E's scoring API against B's live snapshot and expected radar ranking."""
 
 import json
+import math
 import unittest
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql.types import StructType
 
 from ml.features import FEATURES
 from ml.ranker import score
+from ml.train import fit, publish_model
 
 try:
+    from serving.radar_job import RadarJob
     from speed import event_parser
-    from speed.post_state import merge_events, recent_posts
+    from speed.aggregation import live_posts
+    from speed.post_state import merge_events
 except ModuleNotFoundError as error:
-    if error.name not in {"speed", "speed.post_state"}:
+    if error.name not in {"serving.radar_job", "speed", "speed.aggregation", "speed.post_state"}:
         raise
-    raise unittest.SkipTest("Requires Module B through B-005. See ml/README.md.") from error
+    raise unittest.SkipTest("Requires Module B through B-012. See ml/README.md.") from error
 
 # B can be on PYTHONPATH before its branch lands on master.
 FIXTURES = Path(event_parser.__file__).resolve().parents[1] / "tests/fixtures/module_b"
@@ -74,7 +79,7 @@ class RadarContractTests(unittest.TestCase):
     def test_missing_model_matches_b_scores_and_radar_order(self):
         self.assert_baseline(self.posts)
 
-    def test_replaying_raw_events_preserves_scores_and_radar_order(self):
+    def test_replay_and_model_rollout_through_radar_job(self):
         lines = (FIXTURES / "raw_events.tsv").read_bytes().splitlines()
         raw = self.spark.createDataFrame(
             [(line.split(b"\t", 1)[1],) for line in lines], "value binary"
@@ -82,10 +87,49 @@ class RadarContractTests(unittest.TestCase):
         batch = event_parser.parse_events(raw)
         state = merge_events(None, batch).localCheckpoint()
         replay = merge_events(state, batch).localCheckpoint()
-        for events in (state, replay):
-            recent = recent_posts(events)
-            live = recent.where("size(reposts) BETWEEN 1 AND 9")
+        live = live_posts(state).localCheckpoint()
+        expected = records("radar_posts")
+        updated = datetime.fromisoformat(expected[0]["_source"]["updated_at"])
+        published = []
+        with TemporaryDirectory() as folder:
+            lake = Path(folder)
+            job = RadarJob(
+                read_posts=lambda: live,
+                publish=published.append,
+                clock=lambda: updated,
+                read_accounts=lambda: self.accounts,
+                score=score,
+                model_root=lake / "models/post_ranker",
+            )
+            # No model yet. Compare all 13 fields, document IDs and ranks with B.
+            self.assertTrue(job.run_once())
+            self.assertEqual(published, [expected])
+            live = live_posts(replay).localCheckpoint()
             self.assert_baseline(live.select(*self.posts.columns))
+            self.assertFalse(job.run_once())
+
+            # Learn one controlled signal independently of the live fixture. The
+            # only quote should move from last to first on the next snapshot.
+            training = self.spark.range(8).select(
+                *[F.lit(0.0).alias(name) for name in FEATURES if name != "is_quote"],
+                (F.col("id") % 2).alias("is_quote"),
+                (F.col("id") % 2 == 1).alias("spread_widely"),
+            )
+            model = fit(training, 30)
+            publish_model(lake, date(2026, 12, 27), model)
+            updated += timedelta(minutes=5)
+            live = live.withColumn("snapshot_ts", F.expr("snapshot_ts + INTERVAL 5 MINUTES"))
+            self.assertTrue(job.run_once())
+            self.assertEqual(len(published), 2)
+            ranked = [doc["_source"] for doc in published[-1]]
+            self.assertEqual([r["rank"] for r in ranked], [1, 2, 3])
+            self.assertEqual(
+                [r["post_uri"] for r in ranked],
+                [expected[i]["_source"]["post_uri"] for i in (2, 0, 1)],
+            )
+            self.assertTrue(all(math.isfinite(r["score"]) for r in ranked))
+            self.assertGreater(ranked[0]["score"], ranked[1]["score"])
+            self.assertEqual(ranked[1]["score"], ranked[2]["score"])
 
     def test_model_with_full_and_projected_accounts(self):
         # Isolate the graph features. The second post's only reposter is missing
