@@ -98,30 +98,42 @@ durations it prints are not those of the jobs with their normal options.
 
 ### Measure the load
 
-`tests/integration/test_b_load.py` measures the speed job on the real stream, with its normal command
-line and options. It needs a crawler that is running, and the same disposable broker and
-`confluent_kafka` as above. `BSKY_LIVE` is the output folder of the crawler, which is only read:
+`tests/integration/test_b_load.py` measures the speed job on real events that the crawler has recorded,
+with the normal command line and its `--available-now` option. It needs the same disposable broker and
+`confluent_kafka` as above. `BSKY_LIVE` is the output folder of a crawler, which may be stopped. The
+folder is only read:
 
 ```bash
 KAFKA_BOOTSTRAP_SERVERS=<broker> BSKY_LIVE=<folder> \
   python -m pytest -p no:cacheprovider tests/integration/test_b_load.py
 ```
 
-It sends the last 3 h 25 of the crawl to Kafka, then follows the crawl for six live 5-minute cycles.
-Expect 60 to 80 minutes, or up to 3.5 hours if the crawl does not cover 3 hours yet. It ends with a
-JSON report, printed whatever the options of pytest. How to read it:
+It takes the latest 3 h 30 min of event time that the closed files cover without an empty minute, and
+fails if there is none. It never reads `.part` files. The first 3 h 10 min go to Kafka, then four
+steps of 5 minutes. After each of the five, the job runs once on the same checkpoint and lake, and
+must add one micro-batch and one version of `live_posts`. It is designed for 10 to 15 minutes with 2
+CPUs and 4 GB. It ends with a JSON report, printed whatever the options of pytest. How to read it:
 
 | Field | Meaning |
 |---|---|
-| `live` | False for the batches that read the replay or catch up. Rates and delays of normal use come only from the others |
-| `event_age_in_kafka_s` | Age of the events when they enter Kafka: hours for the replay, the delay of the crawled files when live |
-| `kafka_to_live_posts_s` | Delay added by the speed job: the wait for the trigger, then the processing |
-| `publication_interval_s` | Time between the Delta commits of two successive snapshots: how often `live_posts` really changes |
-| `trigger_interval_s` | Time between the starts of two successive batches. It can stay at 300 while the line above varies, because batches do not all take the same time |
+| `batches` | One line per run: the first reads 3 h 10 min of events, the others 5 minutes each |
+| `input_per_event_s` | Events per second of event time: the rate of the real stream, not the speed of the replay |
+| `duration_s` | Processing time of the micro-batch, from its start to its commit |
+| `spark_start_s`, `spark_stop_s` | Time before and after the micro-batch. They are not part of `duration_s`, and a job that keeps running does not pay them for each batch |
+| `processed_per_s` | Events per second of `duration_s` |
 | `duplicates` | Events delivered again, with the same `did`, `rev`, `collection` and `rkey`. Compared by 64-bit hash |
 | `irrelevant`, `invalid`, `malformed` | Events that B does not use; posts and reposts without what B needs; messages that are not events. The job reports the three together, as `filtered` |
 | `cpus_used` | Job and test together, without Kafka |
+| `bottlenecks` | Time of each phase, and the slowest one, for the first batch and for the mean of the steps |
+| `snapshot_frequency` | Cited from earlier runs, not measured by this one |
 | `plan` | Observed values next to the estimates of PLAN.md, which are not limits |
+
+**A replay does not prove the 5-minute cadence or the live delay.** Each run starts when the previous
+one is over, without waiting for a trigger. For the cadence, the report cites two runs on the live
+stream that passed on 2026-12-31 with the same speed job (run `B-014-e7e6824cf0ce`, logs
+`r1-runtime-1-B-014-ed9942911d` and `r1-runtime-1-B-014-e1bb1dd5af`): snapshots were published 297 to
+303 s apart, and live batches took 44 to 53 s with 2 CPUs. Tasks B-008 and B-012 test the real
+5-minute trigger.
 
 "State" means four different things, which grow and shrink at different times:
 
@@ -132,9 +144,9 @@ JSON report, printed whatever the options of pytest. How to read it:
 | Rows of `recent_events` | `recent_events.rows` | Until their whole hour is over 6 hours old: 6 to 7 hours |
 | Files of replaced versions | `obsolete_bytes` | Until `VACUUM`, at least one day of computer time |
 
-The run covers about 4 hours of events, so it normally ends before the first hour is removed from
-`recent_events`, and before the markers reach their limit: `test_b_recovery.py` checks the removal with
-synthetic events. It does not measure the radar job, a day of accumulated files, or `VACUUM`.
+The run covers 3.5 hours of events, so it ends before the first hour is removed from `recent_events`,
+and before the markers reach their limit: `test_b_recovery.py` checks the removal with synthetic
+events. It does not measure the radar job, a day of accumulated files, or `VACUUM`.
 
 ## Snapshots of `live_posts`
 

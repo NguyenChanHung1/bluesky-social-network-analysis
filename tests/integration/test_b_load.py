@@ -1,27 +1,27 @@
-"""Measure the speed job on the real stream: throughput, latency and retained state (PLAN.md section 6).
+"""Measure the speed job on recorded real events: throughput, processing time and retained state
+(PLAN.md section 6).
 
 Run inside the shared Spark image, with confluent_kafka installed, KAFKA_BOOTSTRAP_SERVERS set to a
-disposable broker whose bluesky.raw topic is empty, and BSKY_LIVE set to the output folder of a crawler
-that is running now. Without them the tests fail instead of being skipped. BSKY_LIVE is only read, and
+disposable broker whose bluesky.raw topic is empty, and BSKY_LIVE set to the output folder of a crawler,
+which may be stopped. Without them the tests fail instead of being skipped. BSKY_LIVE is only read, and
 every table and checkpoint is in a temporary folder.
 
-  replay    the files of the last 3 h 25 are sent to Kafka, to fill the 3 hours that the job keeps
-  live      the crawl is followed while it is written, and each event is sent as soon as it is readable
-  job       the normal command line, unchanged, with its normal options and its 5-minute trigger
-  audit     after the job has stopped, Python reads the same Kafka offsets again and classifies every
-            message with its own rules. Spark then measures each version of the Delta tables
+  select    the latest 3 h 30 min of event time that closed files cover without an empty minute
+  replay    the first 3 h 10 min are sent to Kafka, then four steps of 5 minutes of event time
+  job       after each of the five, the normal command line with --available-now, always with the same
+            checkpoint and lake. Each run must add one micro-batch and one version of live_posts
+  audit     after the last run, Python reads the same Kafka offsets again and classifies every message
+            with its own rules. Spark then measures each version of the Delta tables
 
-The first micro-batch reads the whole replay, and the next one may only catch up. Neither counts as a
-live cycle: see _first_live. The run ends after LIVE_CYCLES live cycles. With 3 h 25 of crawl available
-it takes 60 to 80 minutes. With less, it waits until the crawl covers 3 hours, or stops at once if that
-cannot fit in LIVE_DEADLINE_S.
+A replay does not prove the 5-minute cadence or the delay of the live stream. The report cites earlier
+live runs for the cadence (EARLIER_LIVE_RUNS) and says that this run did not measure it.
 
 The volumes of PLAN.md are estimates: they are reported next to the observed values, never asserted.
-The computer's clock and Kafka's timestamps only measure delays, never the age of a post.
+Designed for 10 to 15 minutes with 2 CPUs and 4 GB. The computer's clock only measures processing time.
 """
 import gzip
+import io
 import json
-import math
 import os
 import platform
 import re
@@ -29,14 +29,15 @@ import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
 import zlib
 from array import array
 from bisect import bisect_right
 from collections import Counter
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import blake2b
+from itertools import pairwise
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -51,14 +52,30 @@ from speed.snapshot import TABLE
 
 ROOT = Path(__file__).resolve().parents[2]
 PARTITIONS = 6
-TRIGGER_S = 300
-ON_TIME_S = 10  # a micro-batch that starts later than this after a trigger is late
-RECENT_S = 3 * 3600
-WARM_S = RECENT_S + 25 * 60  # event time to replay before the live part
-FRESH_S = 600  # crawled files are closed every 5 minutes: older events are not live
-LIVE_CYCLES = 6
-MIN_CONSECUTIVE = 3
-LIVE_DEADLINE_S = 10_000  # leaves over an hour of the 14,400 s for the audit
+MINUTE_US = 60_000_000
+RECENT_US = 180 * MINUTE_US
+CUTS_MIN = (0, 190, 195, 200, 205, 210)  # each run reads the events between two cuts, end excluded
+INTERVAL_US = CUTS_MIN[-1] * MINUTE_US
+RUNS = len(CUTS_MIN) - 1
+SNAPSHOTS_PER_DAY = 288  # one every 5 minutes, as in PLAN.md
+JOBS_DEADLINE_S = 2_400  # leaves 20 minutes of the 3,600 s for the audit
+
+NOT_MEASURED = "not measured by this run"
+EARLIER_LIVE_RUNS = {
+    "status": NOT_MEASURED,
+    "source": "two runs on the live stream on 2026-12-31, with the same speed job",
+    "run": "B-014-e7e6824cf0ce",
+    "logs": ["r1-runtime-1-B-014-ed9942911d", "r1-runtime-1-B-014-e1bb1dd5af"],
+    "seconds_between_snapshots": "297 to 303",
+    "live_batch_seconds": "44 to 53, with 2 CPUs",
+    "plan": "a snapshot every 300 s",
+    "real_trigger_tested_by": ["B-008", "B-012"],
+}
+LIMITS = [
+    "A replay does not prove the 5-minute cadence or the live delay.",
+    "3 h 30 min of events cannot show the removal of hours older than 6 hours, nor a daily VACUUM.",
+    "The volumes of PLAN.md are estimates, not limits.",
+]
 
 
 # --- Rules of the audit, written without speed/event_parser.py ---------------------------------------
@@ -121,18 +138,31 @@ def identity(event):
     return int.from_bytes(blake2b(text, digest_size=8).digest(), "little")
 
 
+@dataclass
+class Tally:
+    """Size and checksum of messages, in any order: equal if the same values were sent and read."""
+    messages: int = 0
+    bytes: int = 0
+    crc_sum: int = 0
+
+    def add(self, value):
+        self.messages += 1
+        self.bytes += len(value)
+        self.crc_sum += zlib.crc32(value)
+
+
 class Audit:
     """Counts, times and duplicates of each micro-batch."""
 
     def __init__(self, batches):
         self.counts = [Counter() for _ in range(batches)]
+        self.tallies = [Tally() for _ in range(batches)]
         self.event_us = [array("q") for _ in range(batches)]
-        self.append_ms = [array("q") for _ in range(batches)]
         self.accepted_max_us = [0] * batches
         self.minutes = Counter()
         self.hashes, self.hash_batch, self.hash_accepted = array("Q"), array("H"), array("B")
 
-    def add(self, batch, value, append_ms):
+    def add(self, batch, value):
         category, event = classify(value)
         self.counts[batch][category] += 1
         if event is None:
@@ -141,8 +171,7 @@ class Audit:
         if accepted and time_us > self.accepted_max_us[batch]:
             self.accepted_max_us[batch] = time_us
         self.event_us[batch].append(time_us)
-        self.append_ms[batch].append(append_ms)
-        self.minutes[time_us // 60_000_000] += 1
+        self.minutes[time_us // MINUTE_US] += 1
         self.hashes.append(identity(event))
         self.hash_batch.append(batch)
         self.hash_accepted.append(accepted)
@@ -164,124 +193,142 @@ class Audit:
                 for found in (again, accepted)]
 
 
-def _spread(values):
-    p50, p95, highest = np.percentile(values, [50, 95, 100])
-    return {"p50": round(float(p50), 1), "p95": round(float(p95), 1), "max": round(float(highest), 1)}
+# --- The recorded events ---------------------------------------------------------------------------
+
+HEAD = re.compile(rb'\{"did":"[^"\\]*","time_us":(\d+)[,}]')  # how Jetstream starts every event
 
 
-# --- The real stream -------------------------------------------------------------------------------
+def _time_us(line):
+    """Event time of a recorded line, or None if it has none."""
+    if match := HEAD.match(line):
+        return int(match[1])
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    time_us = event.get("time_us") if isinstance(event, dict) else None
+    return time_us if type(time_us) is int else None
 
-class Tail:
-    """Read the complete lines of a crawled file, also while the crawler is still writing it.
 
-    README.md says to skip .part files because their end is missing. Here the missing end is read
-    later: the position is kept, and stays valid when the crawler renames the file.
+def _lines(path):
+    with gzip.open(path, "rb") as file, io.BufferedReader(file, 1 << 20) as lines:
+        for line in lines:
+            yield line.removesuffix(b"\n")
+
+
+def _closed_files(folder):
+    """The closed files in the order of recording: (time of creation, first time_us, path).
+
+    README.md says to skip .part files: they are still being written, or were left by a crash.
     """
-
-    def __init__(self, final):
-        self.final, self.part = final, final.with_name(final.name + ".part")
-        self.position, self.rest = 0, b""
-        self.inflate = zlib.decompressobj(31)  # 31: gzip format
-
-    def lines(self):
-        while not self.inflate.eof:
-            try:
-                with (self.final if self.final.exists() else self.part).open("rb") as file:
-                    file.seek(self.position)
-                    chunk = file.read(1 << 20)
-            except FileNotFoundError:  # renamed just now: read it next time
-                return
-            if not chunk:
-                return
-            self.position += len(chunk)
-            *lines, self.rest = (self.rest + self.inflate.decompress(chunk)).split(b"\n")
-            yield from lines
+    found = []
+    for path in folder.rglob("*.jsonl.gz"):
+        if match := re.fullmatch(r"(\d+)-(\d+)\.jsonl\.gz", path.name):
+            found.append((int(match[2]), int(match[1]), path))
+    return sorted(found)
 
 
-def _crawled_files(folder):
-    """The crawled files, by (time of creation, first time_us): final path, and whether unfinished."""
-    found = {}
-    for path in folder.rglob("*.jsonl.gz*"):
-        name = path.name.removesuffix(".part")
-        match = re.fullmatch(r"(\d+)-(\d+)\.jsonl\.gz", name)
-        if match:
-            key, unfinished = (int(match[2]), int(match[1])), name != path.name
-            if not unfinished or key not in found:
-                found[key] = (path.with_name(name), unfinished)
-    return found
+def _scan(path):
+    """For each UTC minute of a file: events, first and last time. Also its lines without a time."""
+    minutes, without_time = {}, 0
+    for line in _lines(path):
+        time_us = _time_us(line)
+        if time_us is None:
+            without_time += 1
+            continue
+        found = minutes.get(time_us // MINUTE_US)
+        if found is None:
+            minutes[time_us // MINUTE_US] = [1, time_us, time_us]
+            continue
+        found[0] += 1
+        if time_us > found[2]:
+            found[2] = time_us
+        elif time_us < found[1]:
+            found[1] = time_us
+    return minutes, without_time
 
 
-class Feeder(threading.Thread):
-    """Send the crawl to Kafka with the producer of the crawler: first the past, then as it grows."""
+def _stretches(minutes):
+    """First and last event time of each series of minutes that all have events, latest first."""
+    series = []
+    for minute in sorted(minutes, reverse=True):
+        if series and minute == series[-1][0] - 1:
+            series[-1][0] = minute
+        else:
+            series.append([minute, minute])
+    return [(minutes[first][1], minutes[last][2]) for first, last in series]
 
-    def __init__(self, folder, servers):
-        super().__init__(daemon=True)
-        self.folder, self.producer = folder, EventProducer(servers)
-        self.halt, self.error = threading.Event(), None
-        self.known, self.reading, self.left_out, self.next_scan = set(), [], set(), 0.0
-        self.sent, self.first_us, self.last_us = 0, None, 0
-        files = _crawled_files(folder)
-        assert files, f"no crawled file in {folder}"
-        wanted = int((time.time() - WARM_S) * 1e6)
-        # The file before `wanted` holds the events just after it. A file covers at most one hour.
-        self.oldest = max((first for _, first in files
-                           if wanted - 3_600_000_000 <= first <= wanted), default=wanted)
 
-    def _scan(self):
-        if time.monotonic() < self.next_scan:
-            return
-        self.next_scan = time.monotonic() + 5
-        files = _crawled_files(self.folder)
-        for key in sorted(files.keys() - self.known):
-            final, unfinished = files[key]
-            if key[1] < self.oldest:
+def _latest_start(minutes):
+    """Start of the latest interval that the events cover, or None.
+
+    The times of the first and last events decide, not the number of minutes: 210 minutes with events
+    can last only 208 minutes and a bit. The interval ends just after the last event.
+    """
+    for first, last in _stretches(minutes):
+        if last + 1 - first >= INTERVAL_US:
+            return last + 1 - INTERVAL_US
+    return None
+
+
+def _select(folder):
+    """Choose the interval and its files, reading the files from the latest hour backwards.
+
+    The crawler starts a new file at each hour of event time. So once an hour is read, nothing is
+    missing after its start, and only the earliest stretch can still become longer.
+    """
+    files = _closed_files(folder)
+    assert files, f"no closed file in {folder}"
+    minutes, scanned, without_time = {}, [], 0
+    for hour in sorted({first // job.HOUR_US for _, first, _ in files}, reverse=True):
+        for created, first, path in files:
+            if first // job.HOUR_US != hour:
                 continue
-            # An unfinished file that is not the newest was left by a crash. The crawler then reads
-            # its events again, so they are in the next files.
-            if unfinished and key != max(files):
-                self.left_out.add(final.name)
-                continue
-            self.known.add(key)
-            self.reading.append(Tail(final))
+            found, lines = _scan(path)
+            without_time += lines
+            for minute, (count, low, high) in found.items():
+                assert minute // 60 == hour, f"{path} holds events of another hour than its name"
+                before = minutes.get(minute, (0, low, high))
+                minutes[minute] = (before[0] + count, min(before[1], low), max(before[2], high))
+            if found:
+                scanned.append((created, first, path, min(low for _, low, _ in found.values()),
+                                max(high for _, _, high in found.values())))
+        start = _latest_start(minutes)
+        if start is not None:
+            return {"start": start, "minutes": minutes, "without_time": without_time,
+                    "scanned": len(scanned),
+                    "files": [(path, low, high) for _, _, path, low, high in sorted(scanned)
+                              if high >= start and low < start + INTERVAL_US]}
+    longest = max((last + 1 - first for first, last in _stretches(minutes)), default=0)
+    raise AssertionError(
+        f"no stretch of {CUTS_MIN[-1]} minutes without an empty minute in the {len(files)} closed "
+        f"files of {folder}: the longest lasts {longest / MINUTE_US:.1f} minutes")
 
-    def _send(self, line):
-        try:
-            event = json.loads(line)
-        except ValueError:
-            event = None
-        if not isinstance(event, dict) or not isinstance(event.get("did"), str):
-            event = {"did": ""}  # only used for the key: the line is sent unchanged
-        self.producer.send(line, event)
-        self.sent += 1
-        time_us = event.get("time_us")
-        if isinstance(time_us, int):
-            self.first_us = min(self.first_us or time_us, time_us)
-            self.last_us = max(self.last_us, time_us)
 
-    def step(self):
-        """Send all that can be read now. Return the number of events."""
-        before = self.sent
-        self._scan()
-        for tail in self.reading:
-            for line in tail.lines():
-                self._send(line)
-        self.reading = [tail for tail in self.reading if not tail.inflate.eof]
-        return self.sent - before
+def _recorded(files, low, high):
+    """The lines whose event time is in [low, high), unchanged, repetitions included.
 
-    def replay(self):
-        """Send the past, until only what arrives in a few seconds is left."""
-        while self.step() > 5_000:
-            self.next_scan = 0.0
-        self.producer.flush()
+    Files are chosen by the times they hold. After a reconnection the crawler reads a few seconds
+    again, so events on both sides of a cut can be in the same file, or in two files.
+    """
+    for path, first, last in files:
+        if last >= low and first < high:
+            for line in _lines(path):
+                time_us = _time_us(line)
+                if time_us is not None and low <= time_us < high:
+                    yield line
 
-    def run(self):
-        try:
-            while not self.halt.wait(1):
-                self.step()
-                self.producer.producer.poll(0)
-            self.producer.flush()
-        except Exception as error:  # reported by the main thread
-            self.error = error
+
+def _send(servers, lines):
+    """Send lines with the producer of the crawler, and wait until Kafka has stored them."""
+    producer, sent = EventProducer(servers), Tally()
+    for line in lines:
+        event = json.loads(line)
+        # The event is only used for the key: the line is sent unchanged.
+        producer.send(line, event if isinstance(event.get("did"), str) else {"did": ""})
+        sent.add(line)
+    producer.flush()
+    return sent
 
 
 def _watermarks(servers):
@@ -316,8 +363,9 @@ def _audit(servers, start, ends):
                 assert message.error() is None, message.error()
                 partition, offset = message.partition(), message.offset()
                 if offset < bounds[partition][-1]:
-                    audit.add(bisect_right(bounds[partition], offset), message.value(),
-                              message.timestamp()[1])
+                    batch = bisect_right(bounds[partition], offset)
+                    audit.add(batch, message.value())
+                    audit.tallies[batch].add(message.value() or b"")
                 if offset >= bounds[partition][-1] - 1 and partition in left:
                     left.discard(partition)
                     consumer.pause([TopicPartition(job.TOPIC, partition)])
@@ -343,24 +391,25 @@ def _processes(group):
 
 
 def _stop(process):
+    """Stop what is left of the process and its JVM."""
     for number in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(process.pid, number)
         except ProcessLookupError:
             pass
-        status = process.wait(60)
+        process.wait(60)
         deadline = time.time() + 60
         while _processes(process.pid) and time.time() < deadline:
             time.sleep(0.5)
         if not _processes(process.pid):
-            return status
+            return
     raise AssertionError("the speed job is still running")
 
 
 def _java_peak_mb(group):
     for process, name in _processes(group).items():
         if name == "java":
-            match = re.search(r"VmHWM:\s+(\d+) kB", Path(f"/proc/{process}/status").read_text())
+            match = re.search(r"VmHWM:\s+(\d+) kB", _read(f"/proc/{process}/status") or "")
             return round(int(match[1]) / 1024) if match else None
     return None
 
@@ -401,41 +450,58 @@ def _spans(checkpoint):
     return spans
 
 
-def _first_live(spans):
-    """The first batch that starts at a trigger, with nothing left from before the previous one.
-
-    That needs a previous batch which began at most one interval earlier and was over in time.
-    """
-    for number in range(1, len(spans)):
-        (previous, over), (start, _) = spans[number - 1:number + 1]
-        if start % TRIGGER_S < ON_TIME_S and over <= start and start - previous < TRIGGER_S + ON_TIME_S:
-            return number
-    return len(spans)
-
-
-def _live_cycles(spans, first_us):
-    """All batches from the first live one whose last 3 hours are covered by the crawl."""
-    return [number for number in range(_first_live(spans), len(spans))
-            if spans[number][0] - FRESH_S - RECENT_S >= first_us / 1e6]
-
-
-def _consecutive(spans, live):
-    """The longest series of live cycles that follow each other after 5 minutes."""
-    best = length = min(1, len(live))
-    for before, after in zip(live, live[1:]):
-        length = length + 1 if abs(spans[after][0] - spans[before][0] - TRIGGER_S) < ON_TIME_S else 1
-        best = max(best, length)
-    return best
+def _versions(lake):
+    """Number of commits of live_posts, counted in its Delta log."""
+    return len(list((lake / TABLE / "_delta_log").glob("?" * 20 + ".json")))
 
 
 def _json_lines(path):
-    """Complete lines only: the last one may still be being written."""
-    lines = path.read_text(encoding="utf-8").split("\n")[:-1]
+    lines = path.read_text(encoding="utf-8").splitlines()
     return [json.loads(line) for line in lines if line.startswith("{")]
 
 
 def _utc(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _run_job(servers, folder, number, deadline):
+    """Run the command line once, until it ends by itself. Return what was seen meanwhile."""
+    lake, checkpoint = folder / "lake", folder / "checkpoint"
+    output, errors = folder / f"stdout-{number}", folder / f"stderr-{number}"
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("PYSPARK_GATEWAY_PORT", "PYSPARK_GATEWAY_SECRET")}
+    env.update(KAFKA_BOOTSTRAP_SERVERS=servers, TMPDIR=str(folder / "tmp"),
+               SPARK_LOCAL_DIRS=str(folder / "spark"))
+    command = [sys.executable, "-m", "speed.live_posts_job", "--lake", str(lake),
+               "--checkpoint", str(checkpoint), "--available-now"]
+    before = len(_spans(checkpoint)), _versions(lake)
+    samples, peak = [_usage()], None
+    launched = time.time()
+    with output.open("w") as out, errors.open("w") as err:
+        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=out, stderr=err,
+                                   start_new_session=True)
+    try:
+        while True:
+            try:
+                status = process.wait(1)
+                break
+            except subprocess.TimeoutExpired:
+                samples.append(_usage())
+                peak = _java_peak_mb(process.pid) or peak
+            assert time.time() < deadline, (
+                f"run {number} is not over in time\n{errors.read_text(errors='replace')[-3000:]}")
+        exited = time.time()
+        samples.append(_usage())
+    finally:
+        _stop(process)
+    result = {"command": " ".join(command), "exit_status": status, "launched": launched,
+              "exited": exited, "samples": samples, "java_peak_mb": peak,
+              "batches": _json_lines(output), "before": before,
+              "after": (len(_spans(checkpoint)), _versions(lake))}
+    print(f"run {number}:", json.dumps({k: v for k, v in result.items() if k != "samples"}),
+          flush=True)
+    assert status == 0, errors.read_text(errors="replace")[-6000:]
+    return result
 
 
 # --- The Delta tables ------------------------------------------------------------------------------
@@ -507,6 +573,7 @@ def _measure_version(spark, events, posts):
         "unix_micros(max(snapshot_ts)) - unix_micros(min(created_at)) AS oldest_post_us").first()
     found = row.asDict()
     found["bytes"] = _file_bytes(posts)
+    found.update(recent_events_rows=events.count(), recent_events_bytes=_file_bytes(events))
 
     state = merge_events(None, events.drop(job.HOUR)).persist()
     try:
@@ -550,7 +617,7 @@ def _retained(spark, path, frame):
             "properties": properties}
 
 
-def _measure_tables(spark, lake, live):
+def _measure_tables(spark, lake):
     spark.conf.set("spark.sql.shuffle.partitions", 16)  # only for the audit: the job has stopped
     events_path, posts_path = lake / job.EVENTS, lake / TABLE
     events_history, posts_history = _history(spark, events_path), _history(spark, posts_path)
@@ -558,14 +625,14 @@ def _measure_tables(spark, lake, live):
                if row.operation == "WRITE" and row.userMetadata}
 
     versions = {}
-    for number in live:
+    for number in range(RUNS):
         versions[number] = _measure_version(
             spark, _load(spark, events_path, appends[number].version),
             _load(spark, posts_path, number))
         print("live_posts version", number, json.dumps(versions[number]), flush=True)
     expiry = {f"{number}-{number + 1}": _expiry(
         _load(spark, posts_path, number), _load(spark, posts_path, number + 1),
-        versions[number + 1]["snapshot_us"]) for number in live[:-1]}
+        versions[number + 1]["snapshot_us"]) for number in range(RUNS - 1)}
 
     events = _load(spark, events_path)
     stored = _retained(spark, events_path, events)
@@ -587,42 +654,6 @@ def _measure_tables(spark, lake, live):
 
 # --- The run ---------------------------------------------------------------------------------------
 
-def _run_job(servers, folder, feeder, began):
-    """Run the command line until there are enough live cycles. Return what was seen meanwhile."""
-    checkpoint, output, errors = folder / "checkpoint", folder / "stdout", folder / "stderr"
-    for name in ("tmp", "spark"):
-        (folder / name).mkdir()
-    env = {name: value for name, value in os.environ.items()
-           if name not in ("PYSPARK_GATEWAY_PORT", "PYSPARK_GATEWAY_SECRET")}
-    env.update(KAFKA_BOOTSTRAP_SERVERS=servers, TMPDIR=str(folder / "tmp"),
-               SPARK_LOCAL_DIRS=str(folder / "spark"))
-    command = [sys.executable, "-m", "speed.live_posts_job", "--lake", str(folder / "lake"),
-               "--checkpoint", str(checkpoint)]
-    print("command:", " ".join(command), flush=True)
-    samples = [_usage()]
-    with output.open("w") as out, errors.open("w") as err:
-        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=out, stderr=err,
-                                   start_new_session=True)
-    try:
-        while True:
-            time.sleep(2)
-            samples.append(_usage())
-            assert feeder.error is None and feeder.is_alive(), f"the feeder stopped: {feeder.error!r}"
-            assert process.poll() is None, errors.read_text(errors="replace")[-6000:]
-            spans, batches = _spans(checkpoint), _json_lines(output)
-            live = _live_cycles(spans, feeder.first_us)
-            if (len(live) >= LIVE_CYCLES and _consecutive(spans, live) >= MIN_CONSECUTIVE
-                    and len(batches) == len(spans)):
-                break
-            assert time.time() - began < LIVE_DEADLINE_S, (
-                f"only {len(live)} live cycles: {spans}\n{errors.read_text(errors='replace')[-3000:]}")
-        peak = _java_peak_mb(process.pid)
-    finally:
-        status = _stop(process)
-    return {"command": command, "status": status, "spans": spans, "batches": batches, "live": live,
-            "samples": samples, "java_peak_mb": peak}
-
-
 @pytest.fixture(scope="module")
 def run(tmp_path_factory):
     """Run the whole scenario. The tests below only look at what it recorded."""
@@ -634,145 +665,174 @@ def run(tmp_path_factory):
         f"{job.TOPIC} is not empty, refusing to write to it: {marks}"
     start = {partition: high for partition, (_, high) in marks.items()}
 
-    feeder = Feeder(source, servers)
-    feeder.replay()
-    assert feeder.first_us, f"no event in the files of {source}"
-    replay = {"seconds": time.time() - began, "events": feeder.sent, "files": len(feeder.known),
-              "first": _utc(feeder.first_us / 1e6), "last": _utc(feeder.last_us / 1e6),
-              "newest_age_s": time.time() - feeder.last_us / 1e6,
-              "end_offsets": {p: high for p, (_, high) in _watermarks(servers).items()}}
-    print("replay:", json.dumps(replay), flush=True)
-    assert replay["newest_age_s"] < FRESH_S, "the crawl is not live: its newest event is too old"
-    missing_s = max(0, feeder.first_us / 1e6 + RECENT_S + FRESH_S - time.time())
-    needed_s = time.time() - began + missing_s + (LIVE_CYCLES + 2) * TRIGGER_S
-    assert needed_s < LIVE_DEADLINE_S, (
-        f"the crawl starts at {replay['first']}: covering 3 hours needs {needed_s:.0f} s")
+    selection = _select(source)  # fails here, before anything is sent, if there is no such stretch
+    cuts = [selection["start"] + minute * MINUTE_US for minute in CUTS_MIN]
+    seconds = {"select": round(time.time() - began, 1), "send": 0.0}
+    print("selected:", _utc(cuts[0] / 1e6), "to", _utc(cuts[-1] / 1e6), "from",
+          len(selection["files"]), "files", flush=True)
 
-    feeder.start()
-    try:
-        result = _run_job(servers, folder, feeder, began)
-    finally:
-        feeder.halt.set()
-        feeder.join(120)
-    assert not feeder.is_alive() and feeder.error is None, feeder.error
-    stored = sum(high for _, high in _watermarks(servers).values()) - sum(start.values())
-    print("batches:", json.dumps(result["batches"]), "live:", result["live"], flush=True)
+    for name in ("tmp", "spark"):
+        (folder / name).mkdir()
+    assert not (folder / "lake").exists() and not (folder / "checkpoint").exists()
+    runs = []
+    for number, (low, high) in enumerate(pairwise(cuts)):
+        sending = time.time()
+        sent = _send(servers, _recorded(selection["files"], low, high))
+        seconds["send"] = round(seconds["send"] + time.time() - sending, 1)
+        ends = {partition: end for partition, (_, end) in _watermarks(servers).items()}
+        runs.append({**_run_job(servers, folder, number, began + JOBS_DEADLINE_S),
+                     "sent": sent, "end_offsets": ends})
+        assert runs[-1]["after"] == (number + 1, number + 1), \
+            f"run {number} must add one micro-batch and one version: {runs[-1]['before']} before, " \
+            f"{runs[-1]['after']} after"
 
-    ends = [batch["end_offsets"] for batch in result["batches"]]
-    audit = _audit(servers, start, ends)
+    auditing = time.time()
+    audit = _audit(servers, start, [one["end_offsets"] for one in runs])
+    seconds["audit_kafka"] = round(time.time() - auditing, 1)
     print("audit:", json.dumps(audit.counts), flush=True)
 
+    measuring = time.time()
     spark = job.create_session(str(folder / "warehouse"))
     try:
-        tables = _measure_tables(spark, folder / "lake", result["live"])
+        tables = _measure_tables(spark, folder / "lake")
     finally:
         spark.stop()
-    return {**result, "began": began, "start": start, "replay": replay, "sent": feeder.sent,
-            "stored": stored, "left_out": sorted(feeder.left_out), "audit": audit, "tables": tables,
-            "first_us": feeder.first_us, "hardware": _hardware(folder),
-            "seconds": time.time() - began}
+    seconds.update(audit_delta=round(time.time() - measuring, 1), total=round(time.time() - began, 1))
+    return {"start": start, "selection": selection, "cuts": cuts, "runs": runs,
+            "spans": _spans(folder / "checkpoint"), "audit": audit, "tables": tables,
+            "hardware": _hardware(folder), "seconds": seconds}
 
 
 # --- The report ------------------------------------------------------------------------------------
 
+PHASES = ("read_and_append_s", "rebuild_and_publish_s", "prune_and_commit_s")
+KINDS = {  # categories of the audit, and share of a day in PLAN.md section 3
+    "posts": (("accepted_post", "invalid_post"), "11%"),
+    "reposts": (("accepted_repost", "invalid_repost", "irrelevant_repost"), "9%"),
+    "likes": (("irrelevant_like",), "65%"),
+    "follows": (("irrelevant_follow",), "8%"),
+    "account events": (("irrelevant_account",), "7%"),
+}
+
+
 def _cpu_share(samples, start, end):
     """CPUs used on average between two times, by the job and this test."""
-    inside = [s for s in samples if start - 2 <= s["at"] <= end + 2 and s["cpu_s"] is not None]
+    inside = [s for s in samples if start - 1 <= s["at"] <= end + 1 and s["cpu_s"] is not None]
     if len(inside) < 2:
         return None
     return round((inside[-1]["cpu_s"] - inside[0]["cpu_s"]) / (inside[-1]["at"] - inside[0]["at"]), 2)
 
 
+def _whole_minutes(cuts):
+    """The UTC minutes that are completely inside the interval."""
+    return range(-(-cuts[0] // MINUTE_US), cuts[-1] // MINUTE_US)
+
+
 def _describe_batches(run):
+    """One line per run. Nothing here compares two runs in computer time: see EARLIER_LIVE_RUNS."""
     audit, tables = run["audit"], run["tables"]
     duplicates, accepted_duplicates = audit.duplicates()
     rows = []
-    for number, (start, end) in enumerate(run["spans"]):
+    for number, (one, (start, end)) in enumerate(zip(run["runs"], run["spans"])):
         appended, published = tables["appends"][number]["at"], tables["publications"][number][2]
-        event_s = np.array(audit.event_us[number]) / 1e6
-        append_s = np.array(audit.append_ms[number]) / 1e3
-        row = {
-            "batch": number, "live": number in run["live"], "start": _utc(start),
+        low, high = run["cuts"][number:number + 2]
+        event_s, received = (high - low) / 1e6, audit.total(number)
+        rows.append({
+            "batch": number, "exit_status": one["exit_status"],
+            "events_from": _utc(low / 1e6), "events_to": _utc(high / 1e6), "event_time_s": event_s,
+            "input_per_event_s": round(received / event_s, 1),
+            "posts_and_reposts_per_event_s": round(audit.posts_and_reposts(number) / event_s, 1),
+            "spark_start_s": round(start - one["launched"], 1),
             "duration_s": round(end - start, 1),
             "read_and_append_s": round(appended - start, 1),
             "rebuild_and_publish_s": round(published - appended, 1),
             "prune_and_commit_s": round(end - published, 1),
-            "cpus_used": _cpu_share(run["samples"], start, end),
-            "received": audit.total(number), "accepted": audit.total(number, "accepted"),
+            "spark_stop_s": round(one["exited"] - end, 1),
+            "processed_per_s": round(received / (end - start)),
+            "cpus_used": _cpu_share(one["samples"], start, end),
+            "java_peak_mb": one["java_peak_mb"],
+            "received": received, "accepted": audit.total(number, "accepted"),
             "irrelevant": audit.total(number, "irrelevant"),
             "invalid": audit.total(number, "invalid"), "malformed": audit.total(number, "malformed"),
             "duplicates": duplicates[number], "accepted_duplicates": accepted_duplicates[number],
-            "processed_per_s": round(audit.total(number) / (end - start)),
-            # Age when the event entered Kafka: hours for the replay, the delay of the crawl when live.
-            "event_age_in_kafka_s": _spread(append_s - event_s),
-            # Delay added by B: the wait for the trigger, then the processing.
-            "kafka_to_live_posts_s": _spread(published - append_s),
-            "newest_event_to_live_posts_s": round(published - audit.accepted_max_us[number] / 1e6, 1),
-        }
-        if number:
-            interval = start - run["spans"][number - 1][0]
-            row["trigger_interval_s"] = round(interval, 1)
-            # Differs from the line above when two batches do not take the same time to publish.
-            row["publication_interval_s"] = round(
-                published - tables["publications"][number - 1][2], 1)
-            row["raw_per_s"] = round(audit.total(number) / interval, 1)
-            row["posts_and_reposts_per_s"] = round(audit.posts_and_reposts(number) / interval, 1)
-        rows.append(row)
+        })
     return rows
 
 
 def _compare_with_plan(run, batches):
-    live = [row for row in batches if row["live"]]
-    versions = [run["tables"]["versions"][number] for number in run["live"]]
-    # Only between two live cycles: the snapshot before the first one may come from the replay.
-    following = [row for row in live if row["batch"] - 1 in run["live"]]
+    audit, versions = run["audit"], list(run["tables"]["versions"].values())
+    counts = sum(audit.counts, Counter())
+    received = sum(row["received"] for row in batches)
+    per_minute = [audit.minutes[minute] / 60 for minute in _whole_minutes(run["cuts"])]
 
     def span(values):
         return f"{min(values):,} to {max(values):,}"
 
+    def total(name):
+        return f"{sum(row[name] for row in batches):,} of {received:,}"
+
     size = sum(v["bytes"] for v in versions) / len(versions)
     return [
-        ("raw events per second", span([r["raw_per_s"] for r in live]), "about 350"),
-        ("posts and reposts per second", span([r["posts_and_reposts_per_s"] for r in live]),
-         "about 70"),
+        ("raw events per second of event time", span([r["input_per_event_s"] for r in batches]),
+         "about 350"),
+        ("the same, minute by minute", f"{min(per_minute):.0f} to {max(per_minute):.0f}",
+         "250 to 500"),
+        ("posts and reposts per second of event time",
+         span([r["posts_and_reposts_per_event_s"] for r in batches]), "about 70"),
+        ("average message, bytes", round(sum(one["sent"].bytes for one in run["runs"]) / received),
+         "550"),
+        *((f"share of {kind}",
+           f"{sum(n for name, n in counts.items() if name.startswith(prefixes)) / received:.1%}", plan)
+          for kind, (prefixes, plan) in KINDS.items()),
+        ("duplicates", total("duplicates"), "some events may arrive twice, no number given"),
+        ("invalid posts and reposts", total("invalid"), "no number given"),
+        ("malformed messages", total("malformed"), "no number given"),
         ("posts of the last 3 hours", span([v["recent_posts"] for v in versions]),
          "290,000 to 440,000"),
         ("rows of live_posts", span([v["rows"] for v in versions]), "13,000 to 28,000"),
         ("MB of live_posts", span([round(v["bytes"] / 1e6, 2) for v in versions]), "about 3"),
-        ("GB per day of replaced snapshots", round(size * 86_400 / TRIGGER_S / 1e9, 2), "about 1"),
-        ("seconds between published snapshots",
-         span([r["publication_interval_s"] for r in following]), "300"),
-        ("seconds between batch starts", span([r["trigger_interval_s"] for r in following]), "300"),
+        (f"GB per day of replaced snapshots, if {SNAPSHOTS_PER_DAY} per day",
+         round(size * SNAPSHOTS_PER_DAY / 1e9, 2), "about 1"),
+        ("seconds between snapshots", NOT_MEASURED, "300"),
     ]
+
+
+def _bottlenecks(batches):
+    """Where the time goes: the large first batch apart, then the mean of the 5-minute steps."""
+    def mean(rows):
+        phases = {name: round(sum(row[name] for row in rows) / len(rows), 1) for name in PHASES}
+        others = {name: round(sum(row[name] for row in rows) / len(rows), 1)
+                  for name in ("spark_start_s", "duration_s", "spark_stop_s")}
+        return {**others, **phases, "slowest_phase": max(phases, key=phases.get)}
+    return {"first_batch": mean(batches[:1]), "mean_of_steps": mean(batches[1:])}
 
 
 @pytest.fixture(scope="module")
 def report(run):
-    batches = _describe_batches(run)
-    live = [row for row in batches if row["live"]]
-    phases = {name: round(sum(row[name] for row in live) / len(live), 1)
-              for name in ("read_and_append_s", "rebuild_and_publish_s", "prune_and_commit_s")}
-    minutes = run["audit"].minutes
-    first, last = min(minutes), max(minutes)
-    covered = [minutes[minute] for minute in range(first, last + 1)]
-    counts = sum(run["audit"].counts, Counter())
-    anon = [s["anon_mb"] for s in run["samples"] if s["anon_mb"] is not None]
+    batches, audit = _describe_batches(run), run["audit"]
+    minutes = [audit.minutes[minute] for minute in _whole_minutes(run["cuts"])]
+    times = np.sort(np.concatenate([np.array(batch) for batch in audit.event_us]))
+    anon = [s["anon_mb"] for one in run["runs"] for s in one["samples"] if s["anon_mb"] is not None]
     return {
-        "command": " ".join(run["command"]), "exit_status": run["status"],
-        "total_seconds": round(run["seconds"]), "hardware": run["hardware"],
-        "replay": run["replay"], "crash_files_left_out": run["left_out"],
-        "coverage": {"first_event": _utc(run["first_us"] / 1e6), "minutes": len(covered),
-                     "empty_minutes": covered.count(0),
-                     "events_per_minute_p50": float(np.median(covered))},
-        "batches": batches, "categories": dict(sorted(counts.items())),
+        "input": "Jetstream events recorded by the crawler, replayed",
+        "snapshot_frequency": EARLIER_LIVE_RUNS, "limits": LIMITS,
+        "command": run["runs"][0]["command"],
+        "exit_statuses": [one["exit_status"] for one in run["runs"]],
+        "seconds": run["seconds"], "hardware": run["hardware"],
+        "interval": {"from": _utc(run["cuts"][0] / 1e6), "to": _utc(run["cuts"][-1] / 1e6),
+                     "files_used": len(run["selection"]["files"]),
+                     "files_read": run["selection"]["scanned"],
+                     "lines_without_time_not_sent": run["selection"]["without_time"],
+                     "whole_minutes": len(minutes), "empty_minutes": minutes.count(0),
+                     "longest_silence_s": round(float(np.diff(times).max()) / 1e6, 1)},
+        "sent": [asdict(one["sent"]) for one in run["runs"]],
+        "batches": batches, "categories": dict(sorted(sum(audit.counts, Counter()).items())),
         "duplicate_identity": "commits: did, rev, collection, rkey. Others: did, kind, seq. "
                               "Compared by 64-bit hash",
-        "expected_hash_collisions": len(run["audit"].hashes) ** 2 / 2 ** 65,
-        "live_versions": run["tables"]["versions"], "expiry": run["tables"]["expiry"],
+        "expected_hash_collisions": len(audit.hashes) ** 2 / 2 ** 65,
+        "versions": run["tables"]["versions"], "expiry": run["tables"]["expiry"],
         "recent_events": run["tables"]["recent_events"], "live_posts": run["tables"]["live_posts"],
-        "java_peak_mb": run["java_peak_mb"], "container_anon_peak_mb": max(anon, default=None),
-        "mean_live_phases_s": phases, "slowest_phase": max(phases, key=phases.get),
-        "mean_live_duration_s": round(sum(row["duration_s"] for row in live) / len(live), 1),
+        "container_anon_peak_mb": max(anon, default=None), "bottlenecks": _bottlenecks(batches),
         "plan": [dict(zip(("quantity", "observed", "plan"), line))
                  for line in _compare_with_plan(run, batches)],
     }
@@ -780,13 +840,39 @@ def report(run):
 
 # --- Tests of the measuring tools, without services --------------------------------------------------
 
+ZERO_US = 1798401600000000  # 2026-12-27T20:00:00Z
+STEP_US = 20_000_000
+
+
+def _event(time_us, rkey="p"):
+    return json.dumps({"did": "did:plc:a", "time_us": time_us, "kind": "commit", "commit": {
+        "collection": "app.bsky.feed.post", "operation": "create", "rkey": rkey, "rev": rkey,
+        "record": {}}}, separators=(",", ":")).encode()
+
+
+def _times(first, last):
+    """An event every 20 seconds, and one at `last`."""
+    return [*range(first, last, STEP_US), last]
+
+
+def _record(folder, times, created=1, suffix=""):
+    """Write events as the crawler does: a new file when the hour changes."""
+    hours = {}
+    for time_us in times:
+        hours.setdefault(time_us // job.HOUR_US, []).append(time_us)
+    for its_times in hours.values():
+        path = folder / f"{its_times[0]}-{created}.jsonl.gz{suffix}"
+        with gzip.open(path, "wb") as file:
+            file.writelines(_event(time_us) + b"\n" for time_us in its_times)
+
+
 def test_the_audit_classifies_known_events():
     """The fixture holds 17 posts and reposts, one of them twice, and 5 events that B does not use."""
     lines = (ROOT / "tests/fixtures/module_b/raw_events.tsv").read_text(encoding="utf-8").splitlines()
-    bad = {"did": "did:plc:a", "time_us": 1798401600000000, "kind": "commit"}
+    bad = {"did": "did:plc:a", "time_us": ZERO_US, "kind": "commit"}
     audit = Audit(2)
     for line in lines:
-        audit.add(0, line.split("\t")[1].encode(), 0)
+        audit.add(0, line.split("\t")[1].encode())
     for value in (
         None, b"not json", b"[]", b'{"did": "did:plc:a"}',
         json.dumps({**bad, "commit": {"collection": "app.bsky.feed.post", "operation": "create",
@@ -795,8 +881,8 @@ def test_the_audit_classifies_known_events():
                                       "rkey": "r", "rev": "2",
                                       "record": {"subject": {"uri": "at://did:plc:b/other/p"}}}}),
     ):
-        audit.add(1, value, 0)
-    audit.add(1, lines[0].split("\t")[1].encode(), 0)
+        audit.add(1, value)
+    audit.add(1, lines[0].split("\t")[1].encode())
     assert audit.counts == [
         {"accepted_post_create": 6, "accepted_post_delete": 1, "accepted_repost_create": 10,
          "irrelevant_like": 1, "irrelevant_follow": 1, "irrelevant_account": 2,
@@ -805,57 +891,120 @@ def test_the_audit_classifies_known_events():
     assert audit.duplicates() == [[1, 1], [1, 1]]
 
 
-def test_a_file_is_read_while_the_crawler_writes_it(tmp_path):
-    final = tmp_path / "1798401600000000-1798401600.jsonl.gz"
-    part = tmp_path / (final.name + ".part")
-    tail = Tail(final)
-    assert list(tail.lines()) == []
-    with gzip.open(part, "wb") as file:
-        file.write(b"one\ntwo\nth")
-        file.flush()
-        assert list(tail.lines()) == [b"one", b"two"]
-        assert _crawled_files(tmp_path) == {(1798401600, 1798401600000000): (final, True)}
-        file.write(b"ree\n")
-    part.rename(final)
-    assert list(tail.lines()) == [b"three"]
-    assert tail.inflate.eof and tail.rest == b""
-    assert _crawled_files(tmp_path) == {(1798401600, 1798401600000000): (final, False)}
+@pytest.mark.parametrize("line, expected", [
+    (_event(ZERO_US), ZERO_US),
+    (b'{"kind": "commit", "time_us": 7, "did": "did:plc:a"}', 7),  # another order, with spaces
+    (b'{"did":"did:plc:a","commit":{"record":{"time_us":5}},"time_us":7}', 7),  # not the nested one
+    (b'{"did":"did:plc:a","time_us":7.5}', None),
+    (b'{"did":"did:plc:a","time_us":"7"}', None),
+    (b'{"did":"did:plc:a"}', None),
+    (b"[7]", None),
+    (b"", None),
+])
+def test_the_time_of_a_line_is_that_of_the_event(line, expected):
+    assert _time_us(line) == expected
 
 
-def test_only_batches_on_time_after_the_backlog_are_live():
-    # The replay takes 7 minutes, the second batch catches up, and one trigger later has no input.
-    spans = [(60, 480), (480, 540), (600, 640), (900, 930), (1200, 1230), (1800, 1830)]
-    assert _first_live(spans) == 2
-    assert _live_cycles(spans, (900 - FRESH_S - RECENT_S) * 1e6) == [3, 4, 5]
-    assert _consecutive(spans, [2, 3, 4, 5]) == 3
-    assert _first_live(spans[:2]) == 2  # none
+@pytest.mark.parametrize("missing_us, found", [(0, True), (1, False), (30_000_000, False)])
+def test_the_first_and_last_events_must_cover_the_interval(tmp_path, missing_us, found):
+    """In all three cases, at least 210 different minutes have an event."""
+    first = ZERO_US + 40_000_000
+    times = _times(first, first + INTERVAL_US - 1 - missing_us)
+    assert len({time_us // MINUTE_US for time_us in times}) >= CUTS_MIN[-1]
+    _record(tmp_path, times)
+    if found:
+        assert _select(tmp_path)["start"] == first  # no spare minute is needed on either side
+    else:
+        with pytest.raises(AssertionError, match="no stretch of 210 minutes"):
+            _select(tmp_path)
 
 
-def test_the_cadence_is_measured_between_publications_not_batch_starts():
-    """B014-001: batches that start every 300 s, but publish after 200, 20 and 80 s."""
-    zero = 1798401600
-    spans = [(zero, zero + 210), (zero + 300, zero + 330), (zero + 600, zero + 690)]
-    published = [zero + 200, zero + 320, zero + 680]
-    audit = Audit(3)
-    for number, (start, _) in enumerate(spans):
-        event = {"did": "did:plc:a", "time_us": (start - 60) * 1_000_000, "kind": "commit",
-                 "commit": {"collection": "app.bsky.feed.post", "operation": "create",
-                            "rkey": f"p{number}", "rev": str(number), "record": {}}}
-        audit.add(number, json.dumps(event), (start - 30) * 1000)
+def test_the_latest_stretch_without_an_empty_minute_is_used(tmp_path):
+    early_end = ZERO_US + INTERVAL_US + 7 * MINUTE_US
+    late_start = early_end + 2 * MINUTE_US
+    late_end = late_start + INTERVAL_US + 3 * MINUTE_US
+    _record(tmp_path, _times(ZERO_US, early_end), created=1)
+    _record(tmp_path, _times(late_start, late_end - 10 * MINUTE_US), created=2)
+    # The latest stretch is too short, so the one before the empty minute is used.
+    assert _select(tmp_path)["start"] == early_end + 1 - INTERVAL_US
+    # An unfinished file does not make it longer, a closed one does.
+    rest = _times(late_end - 10 * MINUTE_US, late_end)
+    _record(tmp_path, rest, created=3, suffix=".part")
+    assert _select(tmp_path)["start"] == early_end + 1 - INTERVAL_US
+    _record(tmp_path, rest, created=3)
+    selection = _select(tmp_path)
+    assert selection["start"] == late_end + 1 - INTERVAL_US
+    assert all(path.suffix == ".gz" and high >= selection["start"]
+               for path, _, high in selection["files"])
+
+
+def test_without_closed_files_nothing_is_selected(tmp_path):
+    _record(tmp_path, _times(ZERO_US, ZERO_US + INTERVAL_US), suffix=".part")
+    with pytest.raises(AssertionError, match="no closed file"):
+        _select(tmp_path)
+
+
+def test_each_recorded_line_is_in_one_step(tmp_path):
+    """Also next to the cuts, and when a reconnection repeats events from before a cut."""
+    _record(tmp_path, _times(ZERO_US, ZERO_US + INTERVAL_US - 1), created=1)
+    cuts = [ZERO_US + minute * MINUTE_US for minute in CUTS_MIN]
+    near = [cut + shift for cut in cuts[1:-1] for shift in (1, 0, -1, -1)]
+    for created, time_us in enumerate(near, 2):
+        _record(tmp_path, [time_us], created=created)
+    # One file that goes back in time across a cut, as after a reconnection.
+    _record(tmp_path, [cuts[2] + 3, cuts[2] - 3, cuts[2] + 3], created=99)
+
+    selection = _select(tmp_path)
+    assert selection["start"] == ZERO_US
+    steps = [list(_recorded(selection["files"], low, high)) for low, high in pairwise(cuts)]
+    for lines, (low, high) in zip(steps, pairwise(cuts)):
+        assert all(low <= json.loads(line)["time_us"] < high for line in lines)
+    written = [line for _, _, path in _closed_files(tmp_path) for line in _lines(path)]
+    assert Counter(line for lines in steps for line in lines) == Counter(written)
+    assert Counter(steps[1])[_event(cuts[2] - 1)] == 2  # repetitions stay
+    assert Counter(steps[2])[_event(cuts[2])] == 2
+
+
+def _invented_run():
+    """Five runs that start every 1,234.5 s: 12 s for Spark, 24 s for the batch, 3 s to stop."""
+    cuts = [ZERO_US + minute * MINUTE_US for minute in CUTS_MIN]
+    audit, runs, spans, appends, publications = Audit(RUNS), [], [], {}, []
+    for number in range(RUNS):
+        launched = ZERO_US / 1e6 + number * 1234.5
+        start = launched + 12
+        audit.add(number, _event(cuts[number], f"p{number}"))
+        runs.append({"launched": launched, "exited": start + 27, "exit_status": 0, "samples": [],
+                     "java_peak_mb": None, "sent": Tally(1, 550, 0)})
+        spans.append((start, start + 24))
+        appends[number] = {"at": start + 5}
+        publications.append((number, "WRITE", start + 20))
     size = {"recent_posts": 1, "rows": 1, "bytes": 1}
-    run = {"audit": audit, "spans": spans, "live": [1, 2], "samples": [], "tables": {
-        "appends": {number: {"at": start + 5} for number, (start, _) in enumerate(spans)},
-        "publications": [(number, "WRITE", at) for number, at in enumerate(published)],
-        "versions": {1: size, 2: size}}}
+    return {"audit": audit, "cuts": cuts, "runs": runs, "spans": spans, "tables": {
+        "appends": appends, "publications": publications,
+        "versions": dict.fromkeys(range(RUNS), size)}}
 
+
+def test_processing_time_does_not_include_the_start_of_spark():
+    batches = _describe_batches(_invented_run())
+    for row in batches:
+        assert (row["spark_start_s"], row["duration_s"], row["spark_stop_s"]) == (12, 24, 3)
+        assert [row[name] for name in PHASES] == [5, 15, 4]
+    assert [row["event_time_s"] for row in batches] == [11_400, 300, 300, 300, 300]
+    assert batches[1]["input_per_event_s"] == round(1 / 300, 1)
+    assert _bottlenecks(batches)["mean_of_steps"]["slowest_phase"] == "rebuild_and_publish_s"
+
+
+def test_the_time_between_replayed_snapshots_is_not_reported_as_the_cadence():
+    """B014-001: the runs of a replay follow each other as fast as they can, without a trigger."""
+    run = _invented_run()
     batches = _describe_batches(run)
-    assert "publication_interval_s" not in batches[0]
-    assert [row["trigger_interval_s"] for row in batches[1:]] == [300, 300]
-    assert [row["publication_interval_s"] for row in batches[1:]] == [120, 360]
-    # The 120 s that follow the replay are not part of the live cadence.
-    observed = {quantity: value for quantity, value, _ in _compare_with_plan(run, batches)}
-    assert observed["seconds between published snapshots"] == "360 to 360"
-    assert observed["seconds between batch starts"] == "300 to 300"
+    plan = _compare_with_plan(run, batches)
+    assert [line for line in plan if "between" in line[0]] == [
+        ("seconds between snapshots", "not measured by this run", "300")]
+    names = " ".join([*batches[0], *_bottlenecks(batches)["mean_of_steps"]])
+    assert not re.search("interval|trigger|cadence|publication|delay", names)
+    text = json.dumps([batches, plan, _bottlenecks(batches)])
+    assert "1234.5" not in text and "1,234.5" not in text
 
 
 # --- Tests of the run ------------------------------------------------------------------------------
@@ -865,85 +1014,86 @@ def test_report(report, capsys):
     with capsys.disabled():
         print("\nB-014 report:", json.dumps(report, indent=1, ensure_ascii=False))
     for line in report["plan"]:
-        assert line["observed"], line
+        assert line["observed"] not in (None, ""), line
 
 
-def test_the_live_cycles_hold_the_real_stream(run, report):
-    """A replay alone fails here: the events were created during the test and arrived soon after."""
-    live = [row for row in report["batches"] if row["live"]]
-    assert len(live) >= LIVE_CYCLES
-    assert _consecutive(run["spans"], run["live"]) >= MIN_CONSECUTIVE
-    newest = [run["audit"].accepted_max_us[number] / 1e6 for number in run["live"]]
-    assert newest[0] > run["began"]
-    assert all(before < after for before, after in zip(newest, newest[1:]))
-    boundary = run["replay"]["end_offsets"]
-    for row in live:
-        start = run["batches"][row["batch"]]["start_offsets"]
-        assert all(start[partition] >= boundary[partition] for partition in boundary)
-        assert row["accepted"] > 0
-        assert row["event_age_in_kafka_s"]["p95"] < FRESH_S
+def test_the_report_cites_the_cadence_and_does_not_claim_it(report):
+    """B014-001, on the real report."""
+    cited = report["snapshot_frequency"]
+    assert cited["status"] == "not measured by this run"
+    assert cited["run"] == "B-014-e7e6824cf0ce" and len(cited["logs"]) == 2
+    assert cited["seconds_between_snapshots"] == "297 to 303"
+    assert "A replay does not prove the 5-minute cadence or the live delay." in report["limits"]
+    [line] = [line for line in report["plan"] if line["quantity"] == "seconds between snapshots"]
+    assert line["observed"] == "not measured by this run"
 
 
-def test_the_crawl_covers_three_hours_before_each_live_snapshot(run, report):
+def test_each_run_adds_one_micro_batch_and_one_version(run):
+    assert len(run["runs"]) == len(run["spans"]) == RUNS == 5
+    for number, one in enumerate(run["runs"]):
+        assert one["command"] == run["runs"][0]["command"]  # same checkpoint and lake
+        assert one["command"].endswith("--available-now")
+        assert one["exit_status"] == 0
+        assert (one["before"], one["after"]) == ((number, number), (number + 1, number + 1))
+        assert [batch["batch_id"] for batch in one["batches"]] == [number]
+    assert [(version, operation) for version, operation, _ in run["tables"]["publications"]] == [
+        (number, "WRITE") for number in range(RUNS)]
+    assert sorted(run["tables"]["appends"]) == list(range(RUNS))
+
+
+def test_each_batch_is_timed_inside_its_own_run(run):
+    """One second of tolerance, because files and processes do not use the same clock reading."""
+    for number, (one, (start, end)) in enumerate(zip(run["runs"], run["spans"])):
+        appended = run["tables"]["appends"][number]["at"]
+        published = run["tables"]["publications"][number][2]
+        moments = [one["launched"], start, appended, published, end, one["exited"]]
+        assert all(before <= after + 1 for before, after in pairwise(moments)), moments
+        assert end > start
+
+
+def test_the_recorded_events_reach_kafka_unchanged(run):
+    """Same number, bytes and checksum, each event in the step of its time, and no event left out."""
+    audit = run["audit"]
+    for number, one in enumerate(run["runs"]):
+        assert one["sent"] == audit.tallies[number]
+        low, high = run["cuts"][number:number + 2]
+        assert low <= min(audit.event_us[number]) and max(audit.event_us[number]) < high
+    missing = [run["selection"]["minutes"][minute][0] - audit.minutes[minute]
+               for minute in _whole_minutes(run["cuts"])]
+    # Kafka may only miss, in the count by minute, events that have a time but no valid account.
+    assert min(missing) >= 0
+    assert sum(missing) <= sum(audit.total(number, "malformed") for number in range(RUNS))
+
+
+def test_the_events_cover_three_hours_before_each_snapshot(run, report):
     """Otherwise the state would be smaller than in normal use."""
-    minutes = run["audit"].minutes
-    for number, version in run["tables"]["versions"].items():
-        last = version["snapshot_us"] // 60_000_000
-        assert run["first_us"] <= version["snapshot_us"] - RECENT_S * 1_000_000
-        empty = [minute for minute in range(last - RECENT_S // 60, last) if not minutes[minute]]
-        assert len(empty) <= 2, f"version {number}: the crawl misses {len(empty)} minutes"
+    assert run["cuts"][-1] - run["cuts"][0] == INTERVAL_US
+    assert report["interval"]["whole_minutes"] >= CUTS_MIN[-1] - 1  # the interval can start mid-minute
+    assert report["interval"]["empty_minutes"] == 0
+    for version in run["tables"]["versions"].values():
+        assert run["cuts"][0] <= version["snapshot_us"] - RECENT_US
 
 
 def test_every_kafka_offset_is_counted_once(run):
-    """Sent, stored, received and accepted events, by the feeder, the broker, the job and the audit."""
-    assert run["sent"] == run["stored"]
+    """Sent, stored, received and accepted events, by the sender, the broker, the job and the audit."""
     previous = run["start"]
-    for number, batch in enumerate(run["batches"]):
-        assert batch["batch_id"] == number
+    for number, one in enumerate(run["runs"]):
+        [batch] = one["batches"]
         # Spark may give no start for the first batch of a checkpoint.
         assert batch["start_offsets"] in ([previous, None] if number == 0 else [previous])
-        size = sum(batch["end_offsets"].values()) - sum(previous.values())
-        observed = batch["received"], batch["accepted"], batch["filtered"]
-        audited = run["audit"].total(number), run["audit"].total(number, "accepted")
-        assert observed == (size, audited[1], size - audited[1])
-        assert audited[0] == size
-        assert run["tables"]["appends"][number]["rows"] == batch["accepted"]
-        previous = batch["end_offsets"]
+        assert batch["end_offsets"] == one["end_offsets"]
+        size = sum(one["end_offsets"].values()) - sum(previous.values())
+        accepted = run["audit"].total(number, "accepted")
+        assert one["sent"].messages == run["audit"].total(number) == size > 0
+        assert (batch["received"], batch["accepted"], batch["filtered"]) == (
+            size, accepted, size - accepted)
+        assert run["tables"]["appends"][number]["rows"] == accepted > 0
+        previous = one["end_offsets"]
 
 
-def test_a_snapshot_is_published_at_each_trigger_with_input(run):
-    """A trigger without new events publishes nothing, so the first event of a batch tells which
-    trigger was due. This also shows that no live batch leaves events behind."""
-    assert job.TRIGGER == "5 minutes"
-    publications = run["tables"]["publications"]
-    assert [(version, operation) for version, operation, _ in publications] == [
-        (number, "WRITE") for number in range(len(run["spans"]))]
-    for number in run["live"]:
-        start, end = run["spans"][number]
-        first = min(run["audit"].append_ms[number]) / 1000
-        # One second, because an event sent just before a trigger may reach the broker after it.
-        due = math.ceil((first + 1) / TRIGGER_S) * TRIGGER_S
-        assert 0 <= start - due < ON_TIME_S, f"batch {number} was due at {_utc(due)}"
-        assert start <= publications[number][2] <= end + 1
-        assert end - start < TRIGGER_S, f"batch {number} was not over before the next trigger"
-
-
-def test_the_reported_cadence_is_that_of_the_delta_history(run, report):
-    """The intervals between live versions add up to the time between the first and the last one.
-    Their length is reported, not limited."""
-    live, publications = run["live"], run["tables"]["publications"]
-    assert live == list(range(live[0], live[-1] + 1))
-    intervals = [report["batches"][number]["publication_interval_s"] for number in live[1:]]
-    assert len(intervals) >= LIVE_CYCLES - 1 and min(intervals) > 0
-    elapsed = publications[live[-1]][2] - publications[live[0]][2]
-    assert sum(intervals) == pytest.approx(elapsed, abs=0.1 * len(intervals))
-    [line] = [line for line in report["plan"]
-              if line["quantity"] == "seconds between published snapshots"]
-    assert line["observed"] == f"{min(intervals):,} to {max(intervals):,}"
-
-
-def test_each_live_snapshot_holds_the_right_posts(run):
+def test_each_snapshot_holds_the_right_posts(run):
     assert run["tables"]["timezone"] == "UTC"
+    assert list(run["tables"]["versions"]) == list(range(RUNS))
     for number, version in run["tables"]["versions"].items():
         assert version["rows"] == version["posts"] > 0
         assert (version["snapshots"], version["invalid_rows"]) == (1, 0)
@@ -956,14 +1106,14 @@ def test_each_live_snapshot_holds_the_right_posts(run):
 
 def test_posts_expire_after_three_hours_of_event_time(run):
     """Posts with 1 to 9 reposts are listed, then leave the list when they pass the limit."""
-    assert len(run["tables"]["expiry"]) >= LIVE_CYCLES - 1
+    assert len(run["tables"]["expiry"]) == RUNS - 1 == 4
     for pair, moved in run["tables"]["expiry"].items():
         assert moved["expired"] > 0, pair
         assert moved["expired_but_listed"] == 0, pair
         assert moved["kept"] > 0, pair
     for version in run["tables"]["versions"].values():
         # The list reaches back to the limit, and the events of older posts are still stored.
-        assert (RECENT_S - 120) * 1_000_000 < version["oldest_post_us"] <= RECENT_S * 1_000_000
+        assert RECENT_US - 2 * MINUTE_US < version["oldest_post_us"] <= RECENT_US
         assert version["comparison"]["too_old"] > 0
         assert version["comparison"]["too_old_but_listed"] == 0
 
@@ -972,17 +1122,16 @@ def test_retained_state_is_bounded_and_accounted_for(run):
     """Three different limits: 3 hours of content, 6 hours of markers, then whole hours of files."""
     for version in run["tables"]["versions"].values():
         assert 0 < version["state_markers_over_3h"] < version["state_rows"]
+        assert version["state_rows"] <= version["recent_events_rows"]
+        assert version["recent_events_bytes"] > 0
         assert version["recent_posts"] == version["rows"] + version["recent_without_repost"] + \
             version["recent_over_9_reposts"]
     stored, posts = run["tables"]["recent_events"], run["tables"]["live_posts"]
+    # 3 h 30 min of events: no hour is old enough to be removed.
     assert stored["oldest_hour"] >= stored["keep_from_hour"]
-    if not stored["prunings"]:  # normal when the crawl covers less than 6 hours
-        assert stored["rows"] == sum(batch["accepted"] for batch in run["batches"])
+    assert stored["prunings"] == 0
+    assert stored["rows"] == sum(run["audit"].total(number, "accepted") for number in range(RUNS))
     # Replaced snapshots stay on disk: nothing runs VACUUM.
     assert posts["obsolete_bytes"] > 0
     for table in (stored, posts):
         assert table["properties"] == {"delta.deletedFileRetentionDuration": "interval 1 days"}
-
-
-def test_the_job_ran_until_it_was_stopped(run):
-    assert run["status"] == -signal.SIGTERM
