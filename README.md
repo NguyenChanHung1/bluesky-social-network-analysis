@@ -81,6 +81,8 @@ Rules that keep the modules independent:
   never committed.
 - **Data and trained models stay out of Git.** They go to the data lake.
 
+For Spark jobs and offline tests, see the [shared Docker runtime](infra/spark/README.md).
+
 ## Services
 
 Kafka, Elasticsearch and Kibana run in Docker and are reachable from this computer only:

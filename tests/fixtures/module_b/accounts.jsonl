@@ -1,0 +1,4 @@
+{"did": "did:plc:synthreposter1", "pagerank_pct": 10.0, "spread_count": 0, "community_id": "12", "community_name": "community 12", "is_kol": false, "computed_at": "2026-12-26T04:00:00Z"}
+{"did": "did:plc:synthreposter1", "pagerank_pct": 99.5, "spread_count": 2, "community_id": "37", "community_name": "community 37", "is_kol": true, "computed_at": "2026-12-27T04:00:00Z"}
+{"did": "did:plc:synthreposter2", "pagerank_pct": 50.0, "spread_count": 0, "community_id": "81", "community_name": null, "is_kol": false, "computed_at": "2026-12-27T04:00:00Z"}
+{"did": "did:plc:synthreposter4", "pagerank_pct": 80.0, "spread_count": 0, "community_id": "37", "community_name": "community 37", "is_kol": false, "computed_at": "2026-12-27T04:00:00Z"}
