@@ -96,6 +96,46 @@ So that both jobs fit in 2 CPUs and 4 GB, the test adds Spark options to `PYSPAR
 smaller heap and fewer tasks (`SMALL` in the test file). The commands above do not use them, so the
 durations it prints are not those of the jobs with their normal options.
 
+### Measure the load
+
+`tests/integration/test_b_load.py` measures the speed job on the real stream, with its normal command
+line and options. It needs a crawler that is running, and the same disposable broker and
+`confluent_kafka` as above. `BSKY_LIVE` is the output folder of the crawler, which is only read:
+
+```bash
+KAFKA_BOOTSTRAP_SERVERS=<broker> BSKY_LIVE=<folder> \
+  python -m pytest -p no:cacheprovider tests/integration/test_b_load.py
+```
+
+It sends the last 3 h 25 of the crawl to Kafka, then follows the crawl for six live 5-minute cycles.
+Expect 60 to 80 minutes, or up to 3.5 hours if the crawl does not cover 3 hours yet. It ends with a
+JSON report, printed whatever the options of pytest. How to read it:
+
+| Field | Meaning |
+|---|---|
+| `live` | False for the batches that read the replay or catch up. Rates and delays of normal use come only from the others |
+| `event_age_in_kafka_s` | Age of the events when they enter Kafka: hours for the replay, the delay of the crawled files when live |
+| `kafka_to_live_posts_s` | Delay added by the speed job: the wait for the trigger, then the processing |
+| `publication_interval_s` | Time between the Delta commits of two successive snapshots: how often `live_posts` really changes |
+| `trigger_interval_s` | Time between the starts of two successive batches. It can stay at 300 while the line above varies, because batches do not all take the same time |
+| `duplicates` | Events delivered again, with the same `did`, `rev`, `collection` and `rkey`. Compared by 64-bit hash |
+| `irrelevant`, `invalid`, `malformed` | Events that B does not use; posts and reposts without what B needs; messages that are not events. The job reports the three together, as `filtered` |
+| `cpus_used` | Job and test together, without Kafka |
+| `plan` | Observed values next to the estimates of PLAN.md, which are not limits |
+
+"State" means four different things, which grow and shrink at different times:
+
+| What | Field | Kept for |
+|---|---|---|
+| Posts and reposts with their content | `state_rows` minus `state_markers_over_3h` | 3 hours of event time |
+| Markers of created and deleted posts | `state_markers_over_3h` | 6 hours of event time |
+| Rows of `recent_events` | `recent_events.rows` | Until their whole hour is over 6 hours old: 6 to 7 hours |
+| Files of replaced versions | `obsolete_bytes` | Until `VACUUM`, at least one day of computer time |
+
+The run covers about 4 hours of events, so it normally ends before the first hour is removed from
+`recent_events`, and before the markers reach their limit: `test_b_recovery.py` checks the removal with
+synthetic events. It does not measure the radar job, a day of accumulated files, or `VACUUM`.
+
 ## Snapshots of `live_posts`
 
 `write_live_posts(state, lake)` in `snapshot.py` replaces the whole Delta table
